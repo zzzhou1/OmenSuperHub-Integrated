@@ -1,0 +1,43 @@
+# Build tools, caches, and build outputs
+.build/
+artifacts/
+src/bin/
+src/Bin/
+src/obj/
+src/packages/
+src/.vs/
+src/*.user
+src/*.suo
+src/LibreHardwareMonitor/**/bin/
+src/LibreHardwareMonitor/**/obj/
+*.pdb
+*.pfx
+
+# Test run outputs, generated fixtures, and logs (keep test source *.cs / *.ps1 / *.py)
+tests/*.exe
+tests/*.log
+tests/replay-source.csv
+tests/isolated-*/
+tests/features-*/
+tests/memory-*/
+tests/game-wake-*/
+tests/curves-*/
+tests/preview-*/
+tests/overlay/
+tests/overlay-*/
+tests/transparent-*/
+tests/modern-*/
+tests/phase-one-*/
+tests/studio-*/
+tests/reader/
+tests/history/*.exe
+tests/history/*.log
+tests/history/*.png
+tests/history/*.csv
+tests/history/synthetic/
+
+# Local private handoff / scratch notes (kept locally, excluded from public repo)
+HANDOFF.md
+FEATURE_TRIAL.md
+稳定性测试.md
+pending-curves-*.json

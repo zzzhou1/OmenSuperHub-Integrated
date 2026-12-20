@@ -1,0 +1,875 @@
+﻿using Microsoft.Win32;
+using System;
+using System.Collections.Generic;
+using System.Drawing;
+using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
+using System.Linq;
+using System.Runtime.InteropServices;
+using System.Windows.Forms;
+using static OmenSuperHub.StudioUi;
+
+namespace OmenSuperHub {
+  // Windows 11 Fluent 2 (Mica) design tokens & primitives with live Dark/Light switching.
+  internal static class StudioUi {
+    [DllImport("dwmapi.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern int DwmSetWindowAttribute(IntPtr window,int attribute,ref int value,int size);
+    [DllImport("user32.dll")]
+    static extern IntPtr MonitorFromPoint(Point point,uint flags);
+    [DllImport("shcore.dll")]
+    static extern int GetDpiForMonitor(IntPtr monitor,int type,out uint x,out uint y);
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern uint GetDpiForSystem();
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern IntPtr SendMessage(IntPtr hWnd,int msg,IntPtr wParam,IntPtr lParam);
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern bool SystemParametersInfo(uint uiAction,uint uiParam,out bool pvParam,uint fWinIni);
+    [DllImport("uxtheme.dll",CharSet=CharSet.Unicode)]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern int SetWindowTheme(IntPtr hWnd,string pszSubAppName,string pszSubIdList);
+    [DllImport("user32.dll")]
+    [DefaultDllImportSearchPaths(DllImportSearchPath.System32)]
+    static extern bool RedrawWindow(IntPtr hWnd,IntPtr lprcUpdate,IntPtr hrgnUpdate,uint flags);
+
+    const int WmSetRedraw=0x000B;
+    const uint RdwInvalidate=0x0001;
+    const uint RdwErase=0x0004;
+    const uint RdwAllChildren=0x0080;
+    const uint RdwFrame=0x0400;
+
+    internal static void SetRedraw(Control control,bool allow) {
+      if(control==null || control.IsDisposed || !control.IsHandleCreated)return;
+      try {
+        SendMessage(control.Handle,WmSetRedraw,allow?(IntPtr)1:IntPtr.Zero,IntPtr.Zero);
+        if(allow) RedrawWindow(control.Handle,IntPtr.Zero,IntPtr.Zero,RdwInvalidate|RdwErase|RdwAllChildren|RdwFrame);
+      } catch { }
+    }
+
+    const int WmChangeUiState=0x0127;
+    const int UisSet=1;
+    const int UisfHideFocus=0x1;
+    const uint SpiGetKeyboardCues=0x100A;
+
+    internal static bool AlwaysShowKeyboardCues() {
+      try { return SystemParametersInfo(SpiGetKeyboardCues,0,out bool always,0) && always; }
+      catch { return false; }
+    }
+
+    // Hide Win32 focus rectangles during mouse interaction while preserving Tab/keyboard focus cues & accessibility.
+    internal static void HideFocusCues(Control control) {
+      if(control==null || control.IsDisposed || SystemInformation.HighContrast || AlwaysShowKeyboardCues())return;
+      var form=control.FindForm() ?? (control as Form);
+      if(form==null || form.IsDisposed || !form.IsHandleCreated)return;
+      try {
+        SendMessage(form.Handle,WmChangeUiState,(IntPtr)((UisfHideFocus<<16)|UisSet),IntPtr.Zero);
+      } catch { }
+    }
+
+    // Apply Win11 native light/dark Explorer scrollbar theme to ScrollableControl / ListBox handles.
+    internal static void ApplyScrollTheme(Control control) {
+      if(control==null || control.IsDisposed || !control.IsHandleCreated)return;
+      try {
+        if(SystemInformation.HighContrast) SetWindowTheme(control.Handle,null,null);
+        else SetWindowTheme(control.Handle,IsLight?"Explorer":"DarkMode_Explorer",null);
+      } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
+    }
+
+    // Pick the working area of the owner window's monitor, falling back to cursor monitor then primary screen.
+    internal static Rectangle ResolveWorkingArea(IWin32Window owner) {
+      try {
+        if(owner is Control c && !c.IsDisposed)return Screen.FromControl(c).WorkingArea;
+        if(owner!=null && owner.Handle!=IntPtr.Zero)return Screen.FromHandle(owner.Handle).WorkingArea;
+      } catch { }
+      try { return Screen.FromPoint(Cursor.Position).WorkingArea; }
+      catch { return Screen.PrimaryScreen.WorkingArea; }
+    }
+
+    static string themeMode="system";
+    internal static event Action ThemeChanged;
+
+    internal static string ThemeMode => themeMode;
+    internal static bool IsLight => themeMode=="light" || (themeMode=="system" && !SystemPrefersDark());
+
+    internal static bool SystemPrefersDark() {
+      try {
+        using(var key=Registry.CurrentUser.OpenSubKey(@"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize")) {
+          var v=key?.GetValue("AppsUseLightTheme");
+          if(v is int n)return n==0;
+        }
+      } catch { }
+      return true;
+    }
+
+    internal static void SetTheme(string mode) {
+      string next=mode=="light"?"light":mode=="dark"?"dark":"system";
+      bool wasLight=IsLight;
+      themeMode=next;
+      if(IsLight!=wasLight)ThemeChanged?.Invoke();
+    }
+
+    internal static string ToggleTheme() {
+      string next=IsLight?"dark":"light";
+      SetTheme(next);
+      return next;
+    }
+
+    // Apply Win11 immersive dark/light title bar, rounded corners, and DWM Mica backdrop.
+    internal static void ApplyWindowChrome(Form window) {
+      if(window==null || window.IsDisposed || !window.IsHandleCreated || SystemInformation.HighContrast)return;
+      try {
+        int dark=IsLight?0:1;
+        DwmSetWindowAttribute(window.Handle,20,ref dark,sizeof(int));
+        int corner=2; // DWMWCP_ROUND
+        DwmSetWindowAttribute(window.Handle,33,ref corner,sizeof(int));
+        int mica=2; // DWMSBT_MAINWINDOW (Win11 22H2+ native Mica)
+        DwmSetWindowAttribute(window.Handle,38,ref mica,sizeof(int));
+        ApplyScrollTheme(window);
+      } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
+    }
+
+    internal static void ApplySmallCorners(IntPtr handle) {
+      if(handle==IntPtr.Zero || SystemInformation.HighContrast)return;
+      try {
+        int corner=3; // DWMWCP_ROUNDSMALL
+        DwmSetWindowAttribute(handle,33,ref corner,sizeof(int));
+      } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
+    }
+
+    internal static void CaptionTheme(Form window) {
+      window.HandleCreated+=(s,e)=>{ApplyWindowChrome(window);HideFocusCues(window);};
+      window.Shown+=(s,e)=>HideFocusCues(window);
+      if(window.IsHandleCreated){ApplyWindowChrome(window);HideFocusCues(window);}
+    }
+
+    internal static Color Hex(int n) => Color.FromArgb(255,(n>>16)&255,(n>>8)&255,n&255);
+
+    // Pure neutral Windows 11 Fluent 2 Dark / Light dynamic palette.
+    internal static Color Page => IsLight?Hex(0xF3F3F3):Hex(0x202020);
+    internal static Color Rail => Page;
+    internal static Color Card => IsLight?Hex(0xFFFFFF):Hex(0x2B2B2B);
+    internal static Color SurfaceAlt => IsLight?Hex(0xF9F9F9):Hex(0x323232);
+    internal static Color HoverFill => IsLight?Hex(0xEAEAEA):Hex(0x343434);
+    internal static Color DisabledFill => IsLight?Hex(0xF5F5F5):Hex(0x2A2A2A);
+
+    // Translucent Fluent 2 control fills (for GDI+ painting over Page or Card).
+    internal static Color ControlFill => IsLight?Color.FromArgb(204,255,255,255):Color.FromArgb(16,255,255,255);
+    internal static Color ControlFillHover => IsLight?Color.FromArgb(224,246,246,246):Color.FromArgb(24,255,255,255);
+    internal static Color ControlFillPressed => IsLight?Color.FromArgb(232,240,240,240):Color.FromArgb(9,255,255,255);
+    internal static Color ControlFillDisabled => IsLight?Color.FromArgb(128,249,249,249):Color.FromArgb(11,255,255,255);
+
+    // Neutral strokes & elevation borders.
+    internal static Color CardStroke => IsLight?Color.FromArgb(15,0,0,0):Color.FromArgb(52,0,0,0);
+    internal static Color Divider => IsLight?Color.FromArgb(15,0,0,0):Color.FromArgb(21,255,255,255);
+    internal static Color GridLine => IsLight?Color.FromArgb(14,0,0,0):Color.FromArgb(16,255,255,255);
+    internal static Color ControlStroke => IsLight?Color.FromArgb(16,0,0,0):Color.FromArgb(18,255,255,255);
+    internal static Color ControlStrokeEdge => IsLight?Color.FromArgb(42,0,0,0):Color.FromArgb(30,255,255,255);
+    internal static Color StrongStroke => IsLight?Color.FromArgb(116,0,0,0):Color.FromArgb(154,255,255,255);
+    internal static Color Border => Divider;
+    internal static Color BorderStrong => StrongStroke;
+
+    // Neutral text hierarchy (WCAG-crisp in both modes).
+    internal static Color Ink => IsLight?Hex(0x1A1A1A):Hex(0xFFFFFF);
+    internal static Color Muted => IsLight?Hex(0x606060):Hex(0xC8C8C8);
+    internal static Color Soft => IsLight?Hex(0x8A8A8A):Hex(0x9A9A9A);
+    internal static Color TextDisabled => IsLight?Hex(0x9E9E9E):Hex(0x707070);
+
+    // Accent & semantic tokens.
+    internal static Color Mint => IsLight?Hex(0x005FB8):Hex(0x60CDFF);
+    internal static Color AccentHover => IsLight?Color.FromArgb(230,0,95,184):Color.FromArgb(230,96,205,255);
+    internal static Color AccentPressed => IsLight?Color.FromArgb(204,0,95,184):Color.FromArgb(204,96,205,255);
+    internal static Color AccentEdge => IsLight?Color.FromArgb(102,0,0,0):Color.FromArgb(36,0,0,0);
+    internal static Color AccentDisabled => IsLight?Color.FromArgb(56,0,0,0):Color.FromArgb(40,255,255,255);
+    internal static Color AccentDisabledInk => IsLight?Color.White:Color.FromArgb(135,255,255,255);
+    internal static Color AccentInk => IsLight?Color.White:Hex(0x000000);
+    internal static Color AccentText => IsLight?Hex(0x003E92):Hex(0x99EBFF);
+    internal static Color Success => IsLight?Hex(0x0F7B0F):Hex(0x6CCB5F);
+    internal static Color Violet => IsLight?Hex(0x6B5CE7):Hex(0xB4A0FF);
+    internal static Color Blue => Mint;
+    internal static Color Selected => IsLight?Hex(0xE7F1FA):Hex(0x27343E);
+    internal static Color SelectedBorder => IsLight?Hex(0x8ABAE4):Hex(0x4D9CC4);
+    internal static Color RailHover => IsLight?Hex(0xEAEAEA):Hex(0x2D2D2D);
+    internal static Color RailActive => IsLight?Hex(0xEAEAEA):Hex(0x2D2D2D);
+    internal static Color TrackBg => IsLight?Hex(0xE0E0E0):Hex(0x3D3D3D);
+    internal static Color SliderRail => IsLight?Hex(0x8D8D8D):Hex(0x9F9F9F);
+    internal static Color ThumbFill => IsLight?Hex(0xFFFFFF):Hex(0x454545);
+    internal static Color FocusOuter => IsLight?Hex(0x1A1A1A):Hex(0xFFFFFF);
+    internal static Color FocusInner => IsLight?Color.FromArgb(179,255,255,255):Color.FromArgb(179,0,0,0);
+    internal static Color Warn => IsLight?Hex(0x9D5D00):Hex(0xF6C86E);
+    internal static Color Danger => IsLight?Hex(0xC42B1C):Hex(0xFF99A4);
+
+    internal static float Dpi() {
+      try {
+        uint x,y;
+        IntPtr monitor=MonitorFromPoint(Cursor.Position,2);
+        if(GetDpiForMonitor(monitor,0,out x,out y)==0 && x>=96)return x/96f;
+      } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
+      try {
+        uint sys=GetDpiForSystem();
+        if(sys>=96)return sys/96f;
+      } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
+      using(var g=Graphics.FromHwnd(IntPtr.Zero))return g.DpiX/96f;
+    }
+
+    internal static void Begin(Graphics g,float dpi) {
+      g.ScaleTransform(dpi,dpi);
+      g.SmoothingMode=SmoothingMode.AntiAlias;
+      g.TextRenderingHint=TextRenderingHint.ClearTypeGridFit;
+    }
+
+    internal static float Hair(Graphics g) {
+      using(var m=g.Transform) {
+        float sx=m.Elements[0];
+        return sx>0.01f?1f/sx:1f;
+      }
+    }
+    internal static float Snap(float v,float px) => (float)Math.Round(v/px)*px;
+
+    static bool TryGetAxisTransform(Graphics g,out float sx,out float sy,out float tx,out float ty) {
+      using(var m=g.Transform) {
+        var el=m.Elements;
+        sx=el[0]; sy=el[3]; tx=el[4]; ty=el[5];
+        return sx>0.01f && sy>0.01f && Math.Abs(el[1])<1e-4f && Math.Abs(el[2])<1e-4f;
+      }
+    }
+
+    struct FontKey : IEquatable<FontKey> {
+      internal readonly string Face;
+      internal readonly int HalfPx;
+      internal readonly FontStyle Style;
+      internal FontKey(string face,int halfPx,FontStyle style){Face=face;HalfPx=halfPx;Style=style;}
+      public bool Equals(FontKey other)=>HalfPx==other.HalfPx && Style==other.Style && string.Equals(Face,other.Face,StringComparison.Ordinal);
+      public override bool Equals(object obj)=>obj is FontKey k && Equals(k);
+      public override int GetHashCode()=>((Face?.GetHashCode()??0)*397)^((HalfPx*7)^(int)Style);
+    }
+
+    static readonly object fontCacheLock=new object();
+    static readonly Dictionary<FontKey,Font> fontCache=new Dictionary<FontKey,Font>(48);
+    static Font GetCachedFont(string face,float pxSize,FontStyle style,out bool owned) {
+      int halfPx=Math.Max(12,(int)Math.Round(pxSize*2f));
+      var key=new FontKey(face,halfPx,style);
+      lock(fontCacheLock) {
+        if(fontCache.TryGetValue(key,out var cached)){owned=false;return cached;}
+        var created=new Font(face,halfPx/2f,style,GraphicsUnit.Pixel);
+        if(fontCache.Count<128){fontCache[key]=created;owned=false;return created;}
+        owned=true;
+        return created;
+      }
+    }
+
+    static readonly object micaCacheLock=new object();
+    static Bitmap micaCache;
+    static bool micaCacheLight;
+    static int micaCacheW, micaCacheH;
+    static void RenderMicaRaw(Graphics g,float w,float h) {
+      using(var bg=new SolidBrush(Page))g.FillRectangle(bg,0,0,w,h);
+      using(var p=new GraphicsPath()) {
+        p.AddEllipse(w*.10f,-h*.35f,w*.70f,h*.90f);
+        using(var b=new PathGradientBrush(p){
+          CenterColor=IsLight?Color.FromArgb(20,150,194,246):Color.FromArgb(22,64,122,190),
+          SurroundColors=new[]{Color.Transparent}
+        })g.FillPath(b,p);
+      }
+      using(var p=new GraphicsPath()) {
+        p.AddEllipse(w*.45f,h*.35f,w*.75f,h*.85f);
+        using(var b=new PathGradientBrush(p){
+          CenterColor=IsLight?Color.FromArgb(14,186,174,238):Color.FromArgb(16,118,92,180),
+          SurroundColors=new[]{Color.Transparent}
+        })g.FillPath(b,p);
+      }
+    }
+
+    static Bitmap GetMicaBitmap(int pxW,int pxH,float sx,float sy,float logicalW,float logicalH) {
+      bool curLight=IsLight;
+      lock(micaCacheLock) {
+        if(micaCache!=null && micaCacheLight==curLight && micaCacheW==pxW && micaCacheH==pxH) return micaCache;
+        var bmp=new Bitmap(pxW,pxH,PixelFormat.Format32bppPArgb);
+        using(var bg=Graphics.FromImage(bmp)) {
+          bg.ScaleTransform(sx,sy);
+          bg.SmoothingMode=SmoothingMode.AntiAlias;
+          RenderMicaRaw(bg,logicalW,logicalH);
+        }
+        micaCache?.Dispose();
+        micaCache=bmp; micaCacheLight=curLight; micaCacheW=pxW; micaCacheH=pxH;
+        return micaCache;
+      }
+    }
+
+    // Subtle Mica ambient desktop tint positioned to keep the x=180 nav boundary seamless (cached 1:1 physical bitmap, clip-culled).
+    internal static void PaintMicaCanvas(Graphics g,float w,float h) {
+      if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
+        int pxW=Math.Max(1,(int)Math.Round(w*sx));
+        int pxH=Math.Max(1,(int)Math.Round(h*sy));
+        if(pxW<=4096 && pxH<=2560) {
+          var bmp=GetMicaBitmap(pxW,pxH,sx,sy,w,h);
+          var st=g.Save();
+          try {
+            g.ResetTransform();
+            int ox=(int)Math.Round(tx), oy=(int)Math.Round(ty);
+            var clip=Rectangle.Ceiling(g.ClipBounds);
+            var full=new Rectangle(ox,oy,pxW,pxH);
+            var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(full,clip) : full;
+            if(inter.Width>0 && inter.Height>0) {
+              var src=new Rectangle(inter.X-ox,inter.Y-oy,inter.Width,inter.Height);
+              g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
+            }
+          } finally { g.Restore(st); }
+          return;
+        }
+      }
+      RenderMicaRaw(g,w,h);
+    }
+
+    // Paint seamless Mica backdrop anchored at y=0 (matching left rail boundary) so ScrollWindowEx can hardware-blit smoothly without full-page repaint.
+    internal static void PaintSubPageMica(Graphics g,float scrollTopLogical,float totalHeightLogical) {
+      if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
+        int pxW=Math.Max(1,(int)Math.Round(1032f*sx));
+        int pxH=Math.Max(1,(int)Math.Round(674f*sy));
+        int srcX=Math.Max(0,Math.Min(pxW-1,(int)Math.Round(188f*sx)));
+        int copyW=pxW-srcX;
+        if(copyW>0 && pxW<=4096 && pxH<=2560) {
+          var bmp=GetMicaBitmap(pxW,pxH,sx,sy,1032f,674f);
+          var st=g.Save();
+          try {
+            g.ResetTransform();
+            int dstX=(int)Math.Round(tx), dstY=(int)Math.Round(ty);
+            var clip=Rectangle.Ceiling(g.ClipBounds);
+            var micaRect=new Rectangle(dstX,dstY,copyW,pxH);
+            var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(micaRect,clip) : micaRect;
+            if(inter.Width>0 && inter.Height>0) {
+              var src=new Rectangle(srcX+(inter.X-dstX),inter.Y-dstY,inter.Width,inter.Height);
+              g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
+            }
+            int totalPxH=(int)Math.Ceiling((totalHeightLogical+24f)*sy);
+            if(totalPxH>pxH) {
+              var lower=new Rectangle(dstX,dstY+pxH,copyW+8,totalPxH-pxH+8);
+              var lowerInter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(lower,clip) : lower;
+              if(lowerInter.Width>0 && lowerInter.Height>0)
+                using(var bg=new SolidBrush(Page)) g.FillRectangle(bg,lowerInter);
+            }
+          } finally { g.Restore(st); }
+          return;
+        }
+      }
+      using(var bg=new SolidBrush(Page))g.FillRectangle(bg,0,0,850,Math.Max(680,totalHeightLogical+24));
+      var saved=g.Save();
+      g.TranslateTransform(-188,0);
+      RenderMicaRaw(g,1032,674);
+      g.Restore(saved);
+    }
+
+    internal static GraphicsPath Round(float x,float y,float w,float h,float radius) {
+      var path=new GraphicsPath();
+      float d=Math.Min(Math.Min(w,h),radius*2);
+      if(d<=0)path.AddRectangle(new RectangleF(x,y,w,h));
+      else {
+        path.AddArc(x,y,d,d,180,90);path.AddArc(x+w-d,y,d,d,270,90);
+        path.AddArc(x+w-d,y+h-d,d,d,0,90);path.AddArc(x,y+h-d,d,d,90,90);path.CloseFigure();
+      }
+      return path;
+    }
+
+    // 1-device-pixel crisp Box with pixel-snapped fill & centered hairline stroke.
+    internal static void Box(Graphics g,float x,float y,float w,float h,float radius,Color fill,Color? stroke=null) {
+      float px=Hair(g), l=Snap(x,px), t=Snap(y,px), r=Snap(x+w,px), b=Snap(y+h,px);
+      if(r<=l || b<=t)return;
+      if(fill.A>0) using(var path=Round(l,t,r-l,b-t,radius)) using(var br=new SolidBrush(fill)) g.FillPath(br,path);
+      if(!stroke.HasValue)return;
+      float o=px/2f;
+      using(var path=Round(l+o,t+o,r-l-px,b-t-px,Math.Max(0,radius-o)))
+      using(var p=new Pen(stroke.Value,px)) g.DrawPath(p,path);
+    }
+
+    // Fluent 2 ControlElevationBorder: 1px perimeter stroke + directional top (dark) / bottom (light/accent) bevel.
+    internal static void ControlEdge(Graphics g,float x,float y,float w,float h,float r,bool accent=false) {
+      float px=Hair(g);
+      Box(g,x,y,w,h,r,Color.Transparent,accent?Color.FromArgb(20,255,255,255):ControlStroke);
+      bool bottom=accent || IsLight;
+      var s=g.Save();
+      g.SetClip(bottom
+        ? new RectangleF(x-1,Snap(y+h,px)-2*px,w+2,3*px)
+        : new RectangleF(x-1,Snap(y,px)-px,w+2,2*px));
+      Box(g,x,y,w,h,r,Color.Transparent,accent?AccentEdge:ControlStrokeEdge);
+      g.Restore(s);
+    }
+
+    // Fluent 2 elevated card: 8px radius, subtle darker CardStroke, zero bright outline.
+    internal static void FluentCard(Graphics g,float x,float y,float w,float h,float radius=8)
+      => Box(g,x,y,w,h,radius,Card,CardStroke);
+
+    // Authentic Win11 double-ring keyboard focus indicator.
+    internal static void FocusRing(Graphics g,float x,float y,float w,float h,float r) {
+      float px=Hair(g);
+      using(var outer=Round(x-px,y-px,w+2*px,h+2*px,r+1))
+      using(var op=new Pen(FocusOuter,2*px)) g.DrawPath(op,outer);
+      using(var inner=Round(x+px,y+px,w-2*px,h-2*px,Math.Max(0,r-0.5f)))
+      using(var ip=new Pen(FocusInner,px)) g.DrawPath(ip,inner);
+    }
+
+    static readonly string NumFace=FontFamily.Families.Any(f=>f.Name=="Segoe UI Semibold")?"Segoe UI Semibold":"Segoe UI";
+    static float Ascent(Font f) => f.Size*f.FontFamily.GetCellAscent(f.Style)/f.FontFamily.GetEmHeight(f.Style);
+
+    // Baseline-aligned Fluent 2 KPI metric rendered at native physical pixel size (zero transform blur).
+    internal static float Metric(Graphics g,string value,string unit,float x,float baseline,float size,float unitSize,Color ink) {
+      var fmt=StringFormat.GenericTypographic;
+      var numStyle=NumFace=="Segoe UI"?FontStyle.Bold:FontStyle.Regular;
+      if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
+        var vf=GetCachedFont(NumFace,size*sy,numStyle,out bool ownV);
+        var uf=GetCachedFont("Segoe UI",unitSize*sy,FontStyle.Regular,out bool ownU);
+        try {
+          float pxX=(float)Math.Round(x*sx+tx);
+          float pxBase=(float)Math.Round(baseline*sy+ty);
+          var st=g.Save();
+          try {
+            g.ResetTransform();
+            g.TextRenderingHint=TextRenderingHint.ClearTypeGridFit;
+            using(var vb=new SolidBrush(ink))
+            using(var ub=new SolidBrush(Muted)) {
+              g.DrawString(value,vf,vb,pxX,pxBase-Ascent(vf),fmt);
+              float pw=g.MeasureString(value,vf,PointF.Empty,fmt).Width;
+              if(!string.IsNullOrEmpty(unit))
+                g.DrawString(unit,uf,ub,(float)Math.Round(pxX+pw+size*sx*.12f),pxBase-Ascent(uf),fmt);
+              return pw/sx;
+            }
+          } finally { g.Restore(st); }
+        } finally {
+          if(ownV)vf.Dispose();
+          if(ownU)uf.Dispose();
+        }
+      }
+      var fallbackVf=GetCachedFont(NumFace,size,numStyle,out bool ownFV);
+      var fallbackUf=GetCachedFont("Segoe UI",unitSize,FontStyle.Regular,out bool ownFU);
+      try {
+        using(var vb=new SolidBrush(ink))
+        using(var ub=new SolidBrush(Muted)) {
+          g.DrawString(value,fallbackVf,vb,x,baseline-Ascent(fallbackVf),fmt);
+          float w=g.MeasureString(value,fallbackVf,PointF.Empty,fmt).Width;
+          if(!string.IsNullOrEmpty(unit)) g.DrawString(unit,fallbackUf,ub,x+w+size*.12f,baseline-Ascent(fallbackUf),fmt);
+          return w;
+        }
+      } finally {
+        if(ownFV)fallbackVf.Dispose();
+        if(ownFU)fallbackUf.Dispose();
+      }
+    }
+
+    const TextFormatFlags MeasureFlags=TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine|TextFormatFlags.NoPadding;
+
+    internal static float MeasureText(Graphics g,string text,float size,bool bold=false,string face="Microsoft YaHei UI") {
+      if(string.IsNullOrEmpty(text))return 0;
+      float sx=1f, sy=1f;
+      if(g!=null && TryGetAxisTransform(g,out float mSx,out float mSy,out _,out _)){sx=mSx;sy=mSy;}
+      var f=GetCachedFont(face,size*sy,bold?FontStyle.Bold:FontStyle.Regular,out bool owned);
+      try {
+        var sz=g!=null
+          ? TextRenderer.MeasureText(g,text,f,new Size(int.MaxValue,int.MaxValue),MeasureFlags)
+          : TextRenderer.MeasureText(text,f,new Size(int.MaxValue,int.MaxValue),MeasureFlags);
+        return sz.Width/sx;
+      } finally {
+        if(owned)f.Dispose();
+      }
+    }
+
+    // Measure text using the exact same physical GDI ClearType font as Label() plus a small safety margin so badges/toasts never clip.
+    internal static float MeasureLabel(Graphics g,string text,float size,bool bold=false,string face="Microsoft YaHei UI") {
+      if(string.IsNullOrEmpty(text))return 0;
+      return MeasureText(g,text,size,bold,face)+2.5f;
+    }
+
+    internal static float BadgeWidth(Graphics g,string text,float maxWidth=0) {
+      float w=(float)Math.Ceiling(MeasureLabel(g,text,12,false))+18;
+      if(maxWidth>24 && w>maxWidth)w=maxWidth;
+      return w;
+    }
+
+    // Crisp native GDI ClearType text rendering at physical pixel coordinates (zero ScaleTransform blur).
+    // Uses native HDC paint clipping (no custom GDI+ SetClip inside Label callers) for minimal per-label overhead.
+    internal static void Label(Graphics g,string text,float x,float y,float width,float height,float size,Color color,
+        bool bold=false,StringAlignment align=StringAlignment.Near,string face="Microsoft YaHei UI") {
+      if(string.IsNullOrEmpty(text) || width<=0 || height<=0)return;
+      var style=bold?FontStyle.Bold:FontStyle.Regular;
+      if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
+        int pxL=(int)Math.Round(x*sx+tx);
+        int pxT=(int)Math.Round(y*sy+ty);
+        int pxR=(int)Math.Round((x+width)*sx+tx);
+        int pxB=(int)Math.Round((y+height)*sy+ty);
+        if(pxR<=pxL || pxB<=pxT)return;
+        var rect=new Rectangle(pxL,pxT,pxR-pxL,pxB-pxT);
+        var f=GetCachedFont(face,size*sy,style,out bool owned);
+        var st=g.Save();
+        try {
+          g.ResetTransform();
+          if(color.A==255) {
+            TextFormatFlags flags=TextFormatFlags.NoPrefix|TextFormatFlags.SingleLine|TextFormatFlags.VerticalCenter
+              |TextFormatFlags.EndEllipsis|TextFormatFlags.NoPadding;
+            if(align==StringAlignment.Center) flags|=TextFormatFlags.HorizontalCenter;
+            else if(align==StringAlignment.Far) flags|=TextFormatFlags.Right;
+            else flags|=TextFormatFlags.Left;
+            TextRenderer.DrawText(g,text,f,rect,color,flags);
+          } else {
+            g.TextRenderingHint=TextRenderingHint.ClearTypeGridFit;
+            using(var brush=new SolidBrush(color))
+            using(var fmt=new StringFormat{Alignment=align,LineAlignment=StringAlignment.Center,
+                Trimming=StringTrimming.EllipsisCharacter,FormatFlags=StringFormatFlags.NoWrap})
+              g.DrawString(text,f,brush,rect,fmt);
+          }
+        } finally {
+          g.Restore(st);
+          if(owned)f.Dispose();
+        }
+        return;
+      }
+      var fallback=GetCachedFont(face,size,style,out bool ownFallback);
+      try {
+        using(var brush=new SolidBrush(color))
+        using(var fmt=new StringFormat{Alignment=align,LineAlignment=StringAlignment.Center,
+            Trimming=StringTrimming.EllipsisCharacter,FormatFlags=StringFormatFlags.NoWrap})
+          g.DrawString(text,fallback,brush,new RectangleF(x,y,width,height),fmt);
+      } finally {
+        if(ownFallback)fallback.Dispose();
+      }
+    }
+
+    // Draw a subtle Fluent 2 status pill directly onto a graphics surface (with optional max width clamping).
+    internal static float Badge(Graphics g,string text,float x,float y,Color? tint=null,Color? textInk=null,float maxWidth=0) {
+      float w=BadgeWidth(g,text,maxWidth);
+      Box(g,x,y,w,22,11,Color.FromArgb(IsLight?26:41,tint??Mint));
+      Label(g,text,x+4,y,Math.Max(8,w-8),22,12,textInk??AccentText,false,StringAlignment.Center);
+      return w;
+    }
+
+    internal static void Dot(Graphics g,Color c,float x,float y,float r) {
+      using(var b=new SolidBrush(c))g.FillEllipse(b,x-r,y-r,r*2,r*2);
+    }
+
+    // Monoline Fluent icons on a 20 x 20 grid with pixel-snapped origin and consistent crisp stroke weight.
+    internal static void Icon(Graphics g,string name,Color color,float x,float y,float size=20) {
+      float px=Hair(g);
+      var state=g.Save();g.TranslateTransform(Snap(x,px),Snap(y,px));g.ScaleTransform(size/20f,size/20f);
+      using(var p=new Pen(color,1.25f*20f/size){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}) {
+        void Line(params int[] v) {
+          var pts=new Point[v.Length/2];for(int i=0;i<pts.Length;i++)pts[i]=new Point(v[i*2],v[i*2+1]);
+          g.DrawLines(p,pts);
+        }
+        void Rect(int a,int b,int w,int h,int r=2){using(var shape=Round(a,b,w,h,r))g.DrawPath(p,shape);}
+        switch(name) {
+          case "home":Rect(2,2,6,7);Rect(12,2,6,4);Rect(2,13,6,5);Rect(12,10,6,8);break;
+          case "layout":Rect(1,3,18,14,3);Line(2,8,18,8);Line(7,9,7,16);break;
+          case "style":g.DrawEllipse(p,2,2,16,16);g.DrawArc(p,5,5,10,10,90,180);Line(10,3,10,17);break;
+          case "curve":case "fan":
+            for(int i=0;i<4;i++){
+              g.DrawBezier(p,10,8,4,4,12,-2,14,4);g.DrawBezier(p,14,4,14,6,12,6,11,9);
+              g.TranslateTransform(10,10);g.RotateTransform(90);g.TranslateTransform(-10,-10);
+            }g.DrawEllipse(p,8,8,4,4);break;
+          case "history":g.DrawArc(p,2,2,16,16,209,308);Line(2,2,2,7,7,7);Line(10,6,10,10,13,12);break;
+          case "keys":Rect(1,4,18,12);for(int i=4;i<18;i+=4){Line(i,8,i+1,8);Line(i,11,i+1,11);}Line(7,14,13,14);break;
+          case "backup":Rect(2,2,16,5);Line(3,8,3,17,17,17,17,8);Line(8,11,12,11);break;
+          case "move":Line(10,1,10,19);Line(1,10,19,10);Line(7,4,10,1,13,4);Line(7,16,10,19,13,16);Line(4,7,1,10,4,13);Line(16,7,19,10,16,13);break;
+          case "office":Rect(2,5,16,12);Line(7,5,7,2,13,2,13,5);Line(2,10,18,10);Line(10,10,10,12);break;
+          case "daily":case "sun":g.DrawEllipse(p,6,6,8,8);for(int i=0;i<8;i++){Line(10,1,10,3);g.TranslateTransform(10,10);g.RotateTransform(45);g.TranslateTransform(-10,-10);}break;
+          case "moon":g.DrawArc(p,3,3,14,14,35,235);g.DrawBezier(p,10f,3f,7.8f,8.5f,10.5f,13.4f,15.73f,14.02f);break;
+          case "game":
+            g.DrawBezier(p,3f,8.5f,4.5f,5f,7f,6.5f,10f,6.5f);
+            g.DrawBezier(p,10f,6.5f,13f,6.5f,15.5f,5f,17f,8.5f);
+            g.DrawBezier(p,17f,8.5f,19f,15.5f,16.5f,17f,13.5f,13.5f);
+            g.DrawLine(p,13.5f,13.5f,6.5f,13.5f);
+            g.DrawBezier(p,6.5f,13.5f,3.5f,17f,1f,15.5f,3f,8.5f);
+            Line(5,10,8,10);Line(6,9,6,11);Dot(g,color,13,11,0.95f);Dot(g,color,15,9.5f,0.95f);break;
+          case "eco":g.DrawBezier(p,5,15,1,5,13,6,17,2);g.DrawBezier(p,17,2,19,13,13,19,5,15);Line(2,18,12,9);break;
+          case "fast":Line(12,1,3,12,9,12,8,19,17,8,11,8,12,1);break;
+          case "check":Line(3,10,8,15,17,5);break;
+          case "pause":Line(7,5,7,15);Line(13,5,13,15);break;
+          case "play":Line(6,3,16,10,6,17,6,3);break;
+          case "memory":Rect(1,5,18,10);Line(5,8,5,11);Line(10,8,10,11);Line(15,8,15,11);Line(4,16,4,17);Line(16,16,16,17);break;
+          case "more":for(int i=4;i<=16;i+=6)Dot(g,color,i,10,1.25f);break;
+          case "undo":Line(8,4,3,9,8,14);g.DrawBezier(p,3,9,13,7,16,10,17,16);break;
+          case "redo":Line(12,4,17,9,12,14);g.DrawBezier(p,17,9,7,7,4,10,3,16);break;
+          case "arrow":Line(4,10,16,10);Line(11,5,16,10,11,15);break;
+          case "eye":g.DrawBezier(p,1,10,6,1,14,1,19,10);g.DrawBezier(p,1,10,6,19,14,19,19,10);g.DrawEllipse(p,7,7,6,6);break;
+          case "perf":g.DrawArc(p,2,4,16,16,165,210);Line(10,12,15,7);Dot(g,color,10,12,1.2f);break;
+          case "overlay":Rect(1,3,18,12,2);Line(6,18,14,18);Line(10,15,10,18);Rect(9,6,8,4,1);break;
+          case "settings":
+            g.DrawEllipse(p,6.5f,6.5f,7,7);
+            for(int i=0;i<6;i++){Line(10,2,10,4);g.TranslateTransform(10,10);g.RotateTransform(60);g.TranslateTransform(-10,-10);}break;
+          case "cpu":Rect(5,5,10,10,2);Line(8,2,8,5);Line(12,2,12,5);Line(8,15,8,18);Line(12,15,12,18);Line(2,8,5,8);Line(2,12,5,12);Line(15,8,18,8);Line(15,12,18,12);break;
+          case "gpu":Rect(2,5,16,10,2);g.DrawEllipse(p,5,7.5f,5,5);g.DrawEllipse(p,12,7.5f,4,4);Line(5,15,5,18);Line(9,15,9,18);break;
+          case "edit":Line(3,17,4,13,14,3,17,6,7,16,3,17);Line(12,5,15,8);break;
+          case "external":Line(7,13,16,4);Line(10,4,16,4,16,10);Line(14,13,14,16,4,16,4,6,7,6);break;
+          case "info":g.DrawEllipse(p,2,2,16,16);Line(10,9,10,14);Dot(g,color,10,6.2f,0.9f);break;
+        }
+      }
+      g.Restore(state);
+    }
+
+    // Mid-tone Win11 Bloom wallpaper backdrop for realistic overlay preview contrast.
+    internal static void Aurora(Graphics g,int w,int h,bool light) {
+      using(var bg=new LinearGradientBrush(new Rectangle(0,0,w,h),
+          light?Hex(0x9DBFE8):Hex(0x132033),
+          light?Hex(0xC9DAF0):Hex(0x1C2538),12f))
+        g.FillRectangle(bg,0,0,w,h);
+      using(var p=new GraphicsPath()) {
+        p.AddEllipse(w*.22f,-h*.55f,w*.62f,h*1.9f);
+        using(var b=new PathGradientBrush(p){
+          CenterColor=light?Color.FromArgb(140,74,136,224):Color.FromArgb(75,54,132,216),
+          SurroundColors=new[]{Color.Transparent}
+        })g.FillPath(b,p);
+      }
+      using(var p=new GraphicsPath()) {
+        p.AddEllipse(w*.42f,-h*.15f,w*.48f,h*1.45f);
+        using(var b=new PathGradientBrush(p){
+          CenterColor=light?Color.FromArgb(90,150,132,230):Color.FromArgb(46,124,104,205),
+          SurroundColors=new[]{Color.Transparent}
+        })g.FillPath(b,p);
+      }
+    }
+  }
+
+  // Non-interactive Fluent 2 status pill badge (clearly distinct from clickable links).
+  internal sealed class StudioBadge : Control {
+    readonly float dpi;
+    internal StringAlignment Align=StringAlignment.Far;
+    internal StudioBadge(float scale,string text) {
+      dpi=scale;Text=text;DoubleBuffered=true;TabStop=false;BackColor=StudioUi.Page;
+    }
+    protected override void OnTextChanged(EventArgs e){base.OnTextChanged(e);Invalidate();}
+    protected override void OnPaint(PaintEventArgs e) {
+      var g=e.Graphics;
+      using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
+      Begin(g,dpi);
+      float w=Width/dpi,h=Height/dpi;
+      float pillW=Math.Min(w,BadgeWidth(g,Text));
+      float x=Align==StringAlignment.Far?Math.Max(0,w-pillW):Align==StringAlignment.Center?Math.Max(0,(w-pillW)/2):0;
+      float y=(h-22)/2;
+      Box(g,x,y,pillW,22,11,Color.FromArgb(IsLight?26:41,Mint));
+      Label(g,Text,x+4,y,Math.Max(8,pillW-8),22,12,AccentText,false,StringAlignment.Center);
+    }
+  }
+
+  // Fluent 2 ToggleSwitch: 40x20 pill, smooth animated knob glide + hover expansion, Win11 focus ring.
+  internal sealed class StudioToggle : CheckBox {
+    readonly float dpi;
+    bool hover;
+    bool silentToggle;
+    float animT;
+    internal StudioToggle(float scale){dpi=scale;DoubleBuffered=true;Cursor=Cursors.Hand;}
+    internal void SetCheckedSilent(bool value) {
+      if(Checked==value)return;
+      StudioAnimator.Cancel(this,"toggle");
+      animT=value?1f:0f;
+      silentToggle=true;
+      try{Checked=value;}finally{silentToggle=false;}
+      Invalidate();
+    }
+    protected override void OnCheckedChanged(EventArgs e){
+      float target=Checked?1f:0f;
+      if(silentToggle || !IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"toggle");
+        animT=target;
+        Invalidate();
+      } else {
+        float start=animT, elapsed=0f;
+        const float dur=0.135f;
+        StudioAnimator.Start(this,"toggle",dt=>{
+          elapsed+=dt;
+          float p=StudioAnimator.EaseOutCubic(elapsed/dur);
+          animT=start+(target-start)*p;
+          Invalidate();
+          if(elapsed>=dur){animT=target;return false;}
+          return true;
+        });
+      }
+      if(!silentToggle)base.OnCheckedChanged(e);
+    }
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+    protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);}
+    protected override void OnPaint(PaintEventArgs e) {
+      var g=e.Graphics;
+      using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
+      Begin(g,dpi);float h=Height/dpi, cy=h/2, kr=hover?7f:6f;
+      float t=Math.Max(0f,Math.Min(1f,animT));
+      Color onFill=hover?AccentHover:Mint;
+      Color offFill=hover?ControlFillHover:Color.FromArgb(0,onFill);
+      Color pillFill=StudioAnimator.LerpColor(offFill,onFill,t);
+      Color? border=t<0.95f?Color.FromArgb((int)Math.Round(StrongStroke.A*(1f-t)),StrongStroke):(Color?)null;
+      Box(g,1,cy-10,40,20,10,pillFill,border);
+      Color knob=StudioAnimator.LerpColor(Muted,AccentInk,t);
+      Dot(g,knob,11f+20f*t,cy,kr);
+      if(Focused && ShowFocusCues) FocusRing(g,1,cy-10,40,20,10);
+      Label(g,Text,50,0,Width/dpi-50,h,13,Ink,false);
+    }
+    protected override void Dispose(bool disposing){if(disposing)StudioAnimator.CancelAll(this);base.Dispose(disposing);}
+  }
+
+  internal sealed class StudioCard : Panel {
+    readonly float scale;
+    internal StudioCard(float dpi) {
+      scale=dpi;BackColor=StudioUi.Page;DoubleBuffered=true;
+    }
+    protected override void OnPaint(PaintEventArgs e) {
+      var g=e.Graphics;
+      using(var bg=new SolidBrush(StudioUi.Page))g.FillRectangle(bg,ClientRectangle);
+      var state=g.Save();StudioUi.Begin(g,scale);
+      StudioUi.FluentCard(g,1,1,Width/scale-2,Height/scale-2,8);
+      g.Restore(state);base.OnPaint(e);
+    }
+  }
+
+  internal sealed class StudioButton : Button {
+    internal string Glyph;
+    internal bool FlatRail, Primary, Profile, Switch, Keycaps, ExternalMark;
+    internal Color? Swatch;
+    internal Func<StudioButton,RectangleF?> ExternalRailPill;
+    bool active;
+    float switchT;
+    bool switchInit;
+    internal bool Active {
+      get => active;
+      set {
+        bool changed=active!=value;
+        active=value;
+        float target=value?1f:0f;
+        if(!Switch) { switchT=target; switchInit=true; return; }
+        if(!switchInit || !changed || !IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+          StudioAnimator.Cancel(this,"switch");
+          switchT=target; switchInit=true;
+          return;
+        }
+        float start=switchT, elapsed=0f;
+        const float dur=0.135f;
+        StudioAnimator.Start(this,"switch",dt=>{
+          elapsed+=dt;
+          float p=StudioAnimator.EaseOutCubic(elapsed/dur);
+          switchT=start+(target-start)*p;
+          Invalidate();
+          if(elapsed>=dur){switchT=target;return false;}
+          return true;
+        });
+      }
+    }
+    bool hover,down;
+    readonly float dpi;
+    internal StudioButton(float scale,string text,string glyph,Action click) {
+      dpi=scale;Text=text;Glyph=glyph;Cursor=Cursors.Hand;
+      FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;BackColor=StudioUi.Page;
+      UseVisualStyleBackColor=false;DoubleBuffered=true;if(click!=null)Click+=(s,e)=>click();
+    }
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);down=hover=false;Invalidate();}
+    protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);down=true;Invalidate();}
+    protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
+    protected override void OnPaint(PaintEventArgs e) {
+      var g=e.Graphics;
+      using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
+      StudioUi.Begin(g,dpi);
+      float w=Width/dpi,h=Height/dpi, r=Profile?8:6;
+
+      if(Swatch.HasValue) {
+        Color fill=Swatch.Value;
+        Color ink=fill.GetBrightness()>.55f?Hex(0x141820):Color.White;
+        if(Active) {
+          using(var ring=Round(1,1,w-2,h-2,r+1))
+          using(var p=new Pen(Ink,2f)) g.DrawPath(p,ring);
+          Box(g,4,4,w-8,h-8,Math.Max(2,r-2),fill,CardStroke);
+        } else {
+          Box(g,2,2,w-4,h-4,r,fill,CardStroke);
+        }
+        if(Focused && ShowFocusCues) FocusRing(g,2,2,w-4,h-4,r);
+        Label(g,Text,4,0,w-8,h,13,ink,false,StringAlignment.Center,"Segoe UI");
+        return;
+      }
+
+      if(FlatRail) {
+        bool navSel=Active && !Switch;
+        Color fill=navSel?RailActive:(hover && Enabled?RailHover:BackColor);
+        Color ink=!Enabled?TextDisabled:Ink;
+        if(fill!=BackColor) Box(g,1,1,w-2,h-2,6,fill);
+        if(ExternalRailPill!=null) {
+          var pill=ExternalRailPill(this);
+          if(pill.HasValue && pill.Value.Height>0.5f)
+            Box(g,pill.Value.X,pill.Value.Y,pill.Value.Width,pill.Value.Height,1.5f,Mint);
+        } else if(navSel) {
+          Box(g,2,h/2-8,3,16,1.5f,Mint);
+        }
+        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,6);
+        bool icon=!string.IsNullOrEmpty(Glyph);
+        if(icon) StudioUi.Icon(g,Glyph,navSel?Mint:(Switch?Muted:ink),15,(h-16)/2,16);
+        float start=icon?40:12;
+        float rightPad=Switch?50:ExternalMark?24:6;
+        Label(g,Text,start,0,w-start-rightPad,h,13,ink,false,StringAlignment.Near);
+        if(ExternalMark) StudioUi.Icon(g,"external",Soft,w-22,(h-12)/2,12);
+        if(Switch) {
+          float sx=w-42, cy=h/2;
+          float t=Math.Max(0f,Math.Min(1f,switchT));
+          Color pillFill=StudioAnimator.LerpColor(Color.FromArgb(0,Mint),Mint,t);
+          Color? border=t<0.95f?Color.FromArgb((int)Math.Round(StrongStroke.A*(1f-t)),StrongStroke):(Color?)null;
+          Box(g,sx,cy-8,32,16,8,pillFill,border);
+          Dot(g,StudioAnimator.LerpColor(Muted,AccentInk,t),sx+8f+16f*t,cy,5);
+        }
+        return;
+      }
+
+      Color btnFill, btnInk;
+      if(Primary) {
+        btnFill=!Enabled?AccentDisabled:down?AccentPressed:hover?AccentHover:Mint;
+        btnInk=!Enabled?AccentDisabledInk:(down?Color.FromArgb(IsLight?179:128,AccentInk):AccentInk);
+      } else {
+        btnFill=!Enabled?ControlFillDisabled:Active?Selected:down?ControlFillPressed:hover?ControlFillHover:ControlFill;
+        btnInk=!Enabled?TextDisabled:Active?AccentText:(down?Muted:Ink);
+      }
+
+      if(Keycaps && !Active && Text.Contains("+")) {
+        Box(g,1,1,w-2,h-2,r,hover?ControlFillHover:Color.Transparent,hover?ControlStroke:(Color?)null);
+        var parts=Text.Split('+');
+        float[] widths=new float[parts.Length];
+        float total=0;
+        for(int i=0;i<parts.Length;i++) {
+          widths[i]=Math.Max(26,MeasureText(g,parts[i],12,false,"Segoe UI")+14);
+          total+=widths[i]+(i>0?14:0);
+        }
+        float cx=(w-total)/2f, cy=(h-24)/2f;
+        for(int i=0;i<parts.Length;i++) {
+          if(i>0) {
+            Label(g,"+",cx,cy,14,24,12,Soft,false,StringAlignment.Center,"Segoe UI");
+            cx+=14;
+          }
+          Box(g,cx,cy,widths[i],24,4,ControlFill);
+          ControlEdge(g,cx,cy,widths[i],24,4);
+          Label(g,parts[i],cx,cy,widths[i],24,12,Ink,false,StringAlignment.Center,"Segoe UI");
+          cx+=widths[i];
+        }
+        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,r);
+        return;
+      }
+
+      Box(g,1,1,w-2,h-2,r,btnFill,Active && !Primary?SelectedBorder:(Color?)null);
+      if(Enabled && !(Active && !Primary)) ControlEdge(g,1,1,w-2,h-2,r,Primary);
+      else if(!Enabled && !Primary) Box(g,1,1,w-2,h-2,r,Color.Transparent,ControlStroke);
+      if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,r);
+
+      bool hasIcon=!string.IsNullOrEmpty(Glyph);
+      float glyphSize=Profile?18:16;
+      if(hasIcon && Text=="") {
+        StudioUi.Icon(g,Glyph,btnInk,(w-glyphSize)/2,(h-glyphSize)/2,glyphSize);
+      } else if(hasIcon && !Profile) {
+        float tw=MeasureText(g,Text,13,Primary);
+        float groupW=glyphSize+6+tw;
+        float gx=Math.Max(10,(w-groupW)/2);
+        StudioUi.Icon(g,Glyph,btnInk,gx,(h-glyphSize)/2,glyphSize);
+        Label(g,Text,gx+glyphSize+6,0,w-(gx+glyphSize+6)-6,h,13,btnInk,Primary,StringAlignment.Near);
+      } else {
+        float left=hasIcon?14:0;
+        if(hasIcon)StudioUi.Icon(g,Glyph,btnInk,left,(h-glyphSize)/2,glyphSize);
+        float start=hasIcon?left+glyphSize+8:2;
+        Label(g,Text,start,0,w-start-(Profile && Active?26:4),h,Profile?14:13,btnInk,(Profile && Active)||Primary,
+          hasIcon?StringAlignment.Near:StringAlignment.Center);
+        if(Profile && Active)StudioUi.Icon(g,"check",btnInk,w-24,(h-14)/2,14);
+      }
+    }
+    protected override void Dispose(bool disposing){if(disposing)StudioAnimator.CancelAll(this);base.Dispose(disposing);}
+  }
+}
