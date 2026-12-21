@@ -8,22 +8,26 @@ using Microsoft.Win32;
 using static OmenSuperHub.StudioUi;
 
 namespace OmenSuperHub {
-  internal sealed class CenterPerfPage : Panel {
+  internal sealed class CenterPerfPage : Panel, IStudioWheelTarget {
     readonly float dpi;
     readonly Canvas inner;
     readonly StudioSmoothScroller scroller;
     readonly StudioPresetPicker presetPicker;
+    readonly StudioSegmented cpuModeSeg, tppModeSeg, fpsModeSeg;
     readonly StudioSlider cpuSlider, tppSlider, fpsSlider;
-    readonly StudioButton cpuApplyBtn, cpuClearBtn, cpuResetBtn;
-    readonly StudioButton tppApplyBtn, tppClearBtn, tppResetBtn;
-    readonly StudioButton fpsApplyBtn, fpsUnlimitBtn, fpsClearBtn, fpsResetBtn;
+    readonly StudioButton cpuApplyBtn, cpuResetBtn;
+    readonly StudioButton tppApplyBtn, tppResetBtn;
+    readonly StudioButton fpsApplyBtn, fpsResetBtn;
     readonly StudioToggle tgpToggle, ppabToggle;
     readonly StudioSegmented dStateSeg;
     readonly StudioButton hotSwitchBtn, refreshRouteBtn;
     readonly List<StudioButton> gfxButtons = new List<StudioButton>();
     readonly List<GfxModeOption> gfxOptions = new List<GfxModeOption>();
-    readonly ToolTip tip = new ToolTip { InitialDelay = 320, ReshowDelay = 120 };
+    readonly StudioToolTip tip = new StudioToolTip(320, 120);
     readonly System.Windows.Forms.Timer displayDebounce = new System.Windows.Forms.Timer { Interval = 260 };
+    RectangleF gfxInfoRect;
+    bool hoverGfxInfo;
+    string lastInnerTip;
 
     IControlActions actions;
     IControlDiagnostics diag;
@@ -35,11 +39,15 @@ namespace OmenSuperHub {
 
     string lastPresetKey;
     bool syncing;
+    bool draftCpuCustom;
     int draftCpuWatts = 100, cpuGestureStartWatts = 100;
     bool cpuDraftDirty, cpuGestureStartDirty;
+    bool draftTppCustom;
     int draftTppWatts = 100, tppGestureStartWatts = 100;
     bool tppDraftDirty, tppGestureStartDirty;
     int[] frameRates = new int[0];
+    int fpsMinCustomIdx;
+    int draftFpsMode; // 0=NotSet(-1), 1=Unlimited(0), 2=Custom(>0)
     int draftFpsIdx, fpsGestureStartIdx;
     bool fpsDraftDirty, fpsGestureStartDirty;
 
@@ -92,31 +100,44 @@ namespace OmenSuperHub {
       dpi = scale;
       DoubleBuffered = true;
       BackColor = Page;
-      AutoScroll = true;
-      HandleCreated += (s, e) => ApplyScrollTheme(this);
+      AutoScroll = false;
 
       inner = new Canvas { BackColor = Page };
-      inner.Size = new Size(Px(816), Px(740));
+      inner.Size = new Size(Px(844), Px(740));
       inner.Paint += PaintInner;
+      inner.MouseMove += OnInnerMouseMove;
+      inner.MouseLeave += (s, e) => { if (hoverGfxInfo) { hoverGfxInfo = false; lastInnerTip = ""; tip.SetToolTip(inner, ""); inner.Invalidate(); } };
       Controls.Add(inner);
       scroller = new StudioSmoothScroller(this, inner, dpi, () => IsDraggingSlider);
 
       presetPicker = new StudioPresetPicker(dpi) { BackColor = Page };
-      presetPicker.SetBounds(Px(600), Px(20), Px(202), Px(34));
+      presetPicker.SetBounds(Px(600), Px(20), Px(202), Px(BtnHeight));
       presetPicker.PresetSelected += key => RequestPresetSwitch?.Invoke(key);
       inner.Controls.Add(presetPicker);
 
       // Row 1 Left Card: CPU Power Limit (x=16, y=96, w=385, h=256)
+      cpuModeSeg = new StudioSegmented(dpi, new[] { "不设置", "自定义" }) { BackColor = Card };
+      cpuModeSeg.SetBounds(Px(36), Px(156), Px(345), Px(BtnHeight));
+      cpuModeSeg.SelectionChanged += idx => {
+        if (syncing) return;
+        draftCpuCustom = idx == 1;
+        RecomputeCpuDirty();
+        UpdateDraftButtons();
+        inner.Invalidate();
+      };
+      inner.Controls.Add(cpuModeSeg);
+
       cpuSlider = new StudioSlider(dpi, 10, 254, " W", () => Mint) { BackColor = Card, LabelWidth = 58 };
-      cpuSlider.SetBounds(Px(36), Px(224), Px(345), Px(36));
+      cpuSlider.SetBounds(Px(36), Px(206), Px(345), Px(36));
       cpuSlider.BeginGesture += () => {
         cpuGestureStartWatts = draftCpuWatts;
         cpuGestureStartDirty = cpuDraftDirty;
       };
       cpuSlider.ValueChanged += (s, e) => {
         if (syncing) return;
+        draftCpuCustom = true;
         draftCpuWatts = cpuSlider.Value;
-        cpuDraftDirty = snap?.CpuPowerWatts.HasValue != true || snap.CpuPowerWatts.Value != draftCpuWatts;
+        RecomputeCpuDirty();
         UpdateDraftButtons();
         inner.Invalidate();
       };
@@ -128,37 +149,47 @@ namespace OmenSuperHub {
       };
       inner.Controls.Add(cpuSlider);
 
-      cpuApplyBtn = Btn("应用限制", "check", 36, 294, 114, 34, ApplyCpuDraft, Card);
+      cpuResetBtn = Btn("还原", null, 247, 304, 58, CompactBtnH, ResetCpuDraft, Card);
+      cpuApplyBtn = Btn("应用", "check", 311, 304, 70, CompactBtnH, ApplyCpuDraft, Card);
       cpuApplyBtn.Primary = true;
-      cpuClearBtn = Btn("取消限制", null, 158, 294, 100, 34, ClearCpuLimit, Card);
-      cpuResetBtn = Btn("还原", null, 266, 294, 72, 34, ResetCpuDraft, Card);
 
       // Row 1 Right Card: GPU Power Controls (x=417, y=96, w=385, h=256)
-      tgpToggle = new StudioToggle(dpi) { Text = "", BackColor = Card };
-      tgpToggle.SetBounds(Px(734), Px(166), Px(48), Px(32));
+      tgpToggle = new StudioToggle(dpi) { Text = "", AccessibleName = "TGP 完整功耗", BackColor = Card };
+      tgpToggle.SetBounds(Px(738), Px(165), Px(44), Px(30));
       tgpToggle.CheckedChanged += (s, e) => ApplyGpuChange();
       inner.Controls.Add(tgpToggle);
 
-      ppabToggle = new StudioToggle(dpi) { Text = "", BackColor = Card };
-      ppabToggle.SetBounds(Px(734), Px(224), Px(48), Px(32));
+      ppabToggle = new StudioToggle(dpi) { Text = "", AccessibleName = "PPAB 动态加速", BackColor = Card };
+      ppabToggle.SetBounds(Px(738), Px(223), Px(44), Px(30));
       ppabToggle.CheckedChanged += (s, e) => ApplyGpuChange();
       inner.Controls.Add(ppabToggle);
 
       dStateSeg = new StudioSegmented(dpi, new[] { "标准", "低功耗" }) { BackColor = Card };
-      dStateSeg.SetBounds(Px(608), Px(288), Px(174), Px(34));
+      dStateSeg.SetBounds(Px(608), Px(281), Px(174), Px(BtnHeight));
       dStateSeg.SelectionChanged += idx => ApplyGpuChange();
       inner.Controls.Add(dStateSeg);
 
       // Card 2 (Dynamic): TPP Concurrent TDP
-      tppSlider = new StudioSlider(dpi, 20, 254, " W", () => Mint) { BackColor = Card, LabelWidth = 64 };
+      tppModeSeg = new StudioSegmented(dpi, new[] { "不设置", "自定义" }) { BackColor = Card };
+      tppModeSeg.SelectionChanged += idx => {
+        if (syncing) return;
+        draftTppCustom = idx == 1;
+        RecomputeTppDirty();
+        UpdateDraftButtons();
+        inner.Invalidate();
+      };
+      inner.Controls.Add(tppModeSeg);
+
+      tppSlider = new StudioSlider(dpi, 20, 254, " W", () => Mint) { BackColor = Card, LabelWidth = 58 };
       tppSlider.BeginGesture += () => {
         tppGestureStartWatts = draftTppWatts;
         tppGestureStartDirty = tppDraftDirty;
       };
       tppSlider.ValueChanged += (s, e) => {
         if (syncing) return;
+        draftTppCustom = true;
         draftTppWatts = tppSlider.Value;
-        tppDraftDirty = snap?.TppWatts.HasValue != true || snap.TppWatts.Value != draftTppWatts;
+        RecomputeTppDirty();
         UpdateDraftButtons();
         inner.Invalidate();
       };
@@ -170,18 +201,27 @@ namespace OmenSuperHub {
       };
       inner.Controls.Add(tppSlider);
 
-      tppApplyBtn = Btn("应用限制", "check", 36, 0, 114, 34, ApplyTppDraft, Card);
+      tppResetBtn = Btn("还原", null, 247, 0, 58, CompactBtnH, ResetTppDraft, Card);
+      tppApplyBtn = Btn("应用", "check", 311, 0, 70, CompactBtnH, ApplyTppDraft, Card);
       tppApplyBtn.Primary = true;
-      tppClearBtn = Btn("不设置", null, 158, 0, 92, 34, ClearTppLimit, Card);
-      tppResetBtn = Btn("还原", null, 258, 0, 72, 34, ResetTppDraft, Card);
 
       // Card 3 (Dynamic): GPU Max Frame Rate
-      fpsSlider = new StudioSlider(dpi, 0, 1, "", () => Violet) {
+      fpsModeSeg = new StudioSegmented(dpi, new[] { "不设置", "不限制", "自定义" }) { BackColor = Card };
+      fpsModeSeg.SelectionChanged += idx => {
+        if (syncing) return;
+        draftFpsMode = idx;
+        RecomputeFpsDirty();
+        UpdateDraftButtons();
+        inner.Invalidate();
+      };
+      inner.Controls.Add(fpsModeSeg);
+
+      fpsSlider = new StudioSlider(dpi, 0, 1, "", () => DataGpu) {
         BackColor = Card,
-        LabelWidth = 84,
+        LabelWidth = 72,
         Formatter = idx => {
           int fps = IndexToFps(idx);
-          return fps > 0 ? fps + " FPS" : "不限制";
+          return fps > 0 ? fps + " FPS" : "—";
         }
       };
       fpsSlider.BeginGesture += () => {
@@ -190,9 +230,9 @@ namespace OmenSuperHub {
       };
       fpsSlider.ValueChanged += (s, e) => {
         if (syncing) return;
+        draftFpsMode = 2;
         draftFpsIdx = fpsSlider.Value;
-        int targetFps = IndexToFps(draftFpsIdx);
-        fpsDraftDirty = snap == null || snap.MaxFrameRate < 0 || snap.MaxFrameRate != targetFps;
+        RecomputeFpsDirty();
         UpdateDraftButtons();
         inner.Invalidate();
       };
@@ -204,23 +244,20 @@ namespace OmenSuperHub {
       };
       inner.Controls.Add(fpsSlider);
 
-      fpsApplyBtn = Btn("应用限帧", "check", 36, 0, 114, 34, ApplyFpsDraft, Card);
+      fpsResetBtn = Btn("还原", null, 648, 0, 58, CompactBtnH, ResetFpsDraft, Card);
+      fpsApplyBtn = Btn("应用", "check", 712, 0, 70, CompactBtnH, ApplyFpsDraft, Card);
       fpsApplyBtn.Primary = true;
-      fpsUnlimitBtn = Btn("不限制", null, 158, 0, 86, 34, UnlimitFps, Card);
-      fpsClearBtn = Btn("不设置", null, 252, 0, 86, 34, ClearFpsLimit, Card);
-      fpsResetBtn = Btn("还原", null, 346, 0, 72, 34, ResetFpsDraft, Card);
 
       // Card 4 (Dynamic): BIOS Graphics Mode & Live Output Route
-      refreshRouteBtn = Btn("刷新检测", null, 690, 0, 92, 30, () => RefreshDisplayRouteAsync(), Card);
-      hotSwitchBtn = Btn("NVIDIA 热切换 (DDS)", "fast", 582, 0, 200, 34, OnHotSwitch, Card);
+      refreshRouteBtn = Btn("刷新检测", null, 690, 0, 92, CompactBtnH, () => RefreshDisplayRouteAsync(), Card);
+      hotSwitchBtn = Btn("NVIDIA 热切换 (DDS)", "fast", 582, 0, 200, BtnHeight, OnHotSwitch, Card);
 
-      tip.SetToolTip(cpuSlider, "拖动调整 CPU PL1 功耗草稿，点击「应用限制」后写入硬件");
-      tip.SetToolTip(cpuClearBtn, "改为「不设置」，不再由 OSH 主动限制 CPU 功耗");
-      tip.SetToolTip(tppSlider, "拖动调整 CPU + GPU 联合功耗上限（TPP），点击「应用限制」后写入硬件");
-      tip.SetToolTip(tppClearBtn, "改为「不设置」，保存后不再由 OSH 主动下发 TPP 上限");
-      tip.SetToolTip(fpsSlider, "拖动调整 NVIDIA 全局最大帧率草稿，点击「应用限帧」后下发驱动");
-      tip.SetToolTip(fpsUnlimitBtn, "明确向 NVIDIA 驱动下发不限制帧率（0）");
-      tip.SetToolTip(fpsClearBtn, "解除限帧并将本预设标记为「不设置」");
+      tip.SetToolTip(cpuModeSeg, "选择「不设置」清除 OSH 限制，或选「自定义」设定 CPU 功耗上限（点击应用生效）");
+      tip.SetToolTip(cpuSlider, "拖动调整 CPU PL1 功耗草稿，点击底部「应用」后一次性写入硬件");
+      tip.SetToolTip(tppModeSeg, "选择「不设置」或「自定义」CPU + GPU 联合功耗上限（点击应用生效）");
+      tip.SetToolTip(tppSlider, "拖动调整 TPP 联合功耗草稿，点击底部「应用」后写入硬件");
+      tip.SetToolTip(fpsModeSeg, "「不设置」不覆盖驱动；「不限制」下发 0；「自定义」按下方滑块限帧");
+      tip.SetToolTip(fpsSlider, "拖动调整 NVIDIA 全局最大帧率草稿，点击底部「应用」后下发驱动");
       tip.SetToolTip(tgpToggle, "开启后释放独立显卡完整 TGP 功耗上限");
       tip.SetToolTip(ppabToggle, "允许 CPU 与 GPU 协同动态调配功耗（Dynamic Boost）");
       tip.SetToolTip(dStateSeg, "标准模式释放完整显卡性能；低功耗模式降低待机与轻载功耗");
@@ -247,14 +284,34 @@ namespace OmenSuperHub {
       return frameRates[idx];
     }
 
-    int FpsToIndex(int fps) {
+    int FpsToCustomIndex(int fps) {
       if (frameRates == null || frameRates.Length == 0) return 0;
-      int best = 0, bestDiff = int.MaxValue;
-      for (int i = 0; i < frameRates.Length; i++) {
+      int start = Math.Min(fpsMinCustomIdx, frameRates.Length - 1);
+      int best = start, bestDiff = int.MaxValue;
+      for (int i = start; i < frameRates.Length; i++) {
         int d = Math.Abs(frameRates[i] - fps);
         if (d < bestDiff) { bestDiff = d; best = i; }
       }
       return best;
+    }
+
+    int TargetFpsValue() => draftFpsMode == 0 ? -1 : draftFpsMode == 1 ? 0 : IndexToFps(draftFpsIdx);
+
+    void RecomputeCpuDirty() {
+      bool liveCustom = snap?.CpuPowerWatts.HasValue == true;
+      int liveWatts = snap?.CpuPowerWatts ?? draftCpuWatts;
+      cpuDraftDirty = (draftCpuCustom != liveCustom) || (draftCpuCustom && draftCpuWatts != liveWatts);
+    }
+
+    void RecomputeTppDirty() {
+      bool liveCustom = snap?.TppWatts.HasValue == true;
+      int liveWatts = snap?.TppWatts ?? draftTppWatts;
+      tppDraftDirty = (draftTppCustom != liveCustom) || (draftTppCustom && draftTppWatts != liveWatts);
+    }
+
+    void RecomputeFpsDirty() {
+      int liveVal = snap != null ? snap.MaxFrameRate : -1;
+      fpsDraftDirty = TargetFpsValue() != liveVal;
     }
 
     internal void Bind(IControlActions ctrl) {
@@ -262,7 +319,7 @@ namespace OmenSuperHub {
       diag = ctrl as IControlDiagnostics;
       var caps = actions?.Capabilities;
       bool hasCpu = caps?.HasCpuPower == true;
-      cpuSlider.Visible = cpuApplyBtn.Visible = cpuClearBtn.Visible = cpuResetBtn.Visible = hasCpu;
+      cpuModeSeg.Visible = cpuSlider.Visible = hasCpu;
       if (hasCpu) {
         cpuSlider.SetRange(caps.CpuPowerMin, caps.CpuPowerMax);
         draftCpuWatts = caps.CpuPowerDefault > 0 ? caps.CpuPowerDefault : 100;
@@ -278,14 +335,16 @@ namespace OmenSuperHub {
 
       frameRates = (caps?.HasNvidiaGpu == true && caps.FrameRates != null && caps.FrameRates.Length > 0)
         ? caps.FrameRates : new int[0];
+      fpsMinCustomIdx = (frameRates.Length > 1 && frameRates[0] == 0) ? 1 : 0;
       if (frameRates.Length > 0) {
-        fpsSlider.SetRange(0, frameRates.Length - 1);
-        draftFpsIdx = 0;
-        fpsSlider.SetValueSilent(0);
+        fpsSlider.SetRange(fpsMinCustomIdx, Math.Max(fpsMinCustomIdx, frameRates.Length - 1));
+        draftFpsIdx = FpsToCustomIndex(120);
+        fpsSlider.SetValueSilent(draftFpsIdx);
       }
 
       RebuildGfxButtons();
       RelayoutCards();
+      UpdateDraftButtons();
       inner.Invalidate();
     }
 
@@ -320,54 +379,48 @@ namespace OmenSuperHub {
         yTpp = y;
         yFps = y;
 
-        tppSlider.Visible = tppApplyBtn.Visible = tppClearBtn.Visible = tppResetBtn.Visible = true;
+        tppModeSeg.Visible = tppSlider.Visible = true;
+        tppModeSeg.SetBounds(Px(36), Px(y + 56), Px(345), Px(30));
         tppSlider.LabelWidth = 58;
-        tppSlider.SetBounds(Px(34), Px(y + 54), Px(349), Px(36));
-        tppApplyBtn.Text = "应用限制";
-        tppApplyBtn.SetBounds(Px(34), Px(y + 134), Px(108), Px(34));
-        tppClearBtn.SetBounds(Px(150), Px(y + 134), Px(88), Px(34));
-        tppResetBtn.SetBounds(Px(246), Px(y + 134), Px(72), Px(34));
+        tppSlider.SetBounds(Px(36), Px(y + 98), Px(345), Px(36));
+        tppResetBtn.SetBounds(Px(247), Px(y + 162), Px(58), Px(CompactBtnH));
+        tppApplyBtn.SetBounds(Px(311), Px(y + 162), Px(70), Px(CompactBtnH));
 
-        fpsSlider.Visible = fpsApplyBtn.Visible = fpsUnlimitBtn.Visible = fpsClearBtn.Visible = fpsResetBtn.Visible = true;
+        fpsModeSeg.Visible = fpsSlider.Visible = true;
+        fpsModeSeg.SetBounds(Px(437), Px(y + 56), Px(345), Px(30));
         fpsSlider.LabelWidth = 68;
-        fpsSlider.SetBounds(Px(435), Px(y + 54), Px(349), Px(36));
-        fpsApplyBtn.Text = "应用";
-        fpsApplyBtn.SetBounds(Px(435), Px(y + 134), Px(76), Px(34));
-        fpsUnlimitBtn.SetBounds(Px(519), Px(y + 134), Px(82), Px(34));
-        fpsClearBtn.SetBounds(Px(609), Px(y + 134), Px(82), Px(34));
-        fpsResetBtn.SetBounds(Px(699), Px(y + 134), Px(76), Px(34));
+        fpsSlider.SetBounds(Px(437), Px(y + 98), Px(345), Px(36));
+        fpsResetBtn.SetBounds(Px(648), Px(y + 162), Px(58), Px(CompactBtnH));
+        fpsApplyBtn.SetBounds(Px(712), Px(y + 162), Px(70), Px(CompactBtnH));
 
-        y += 184 + 16;
+        y += 206 + 16;
       } else {
         if (hasTpp) {
           yTpp = y;
-          tppSlider.Visible = tppApplyBtn.Visible = tppClearBtn.Visible = tppResetBtn.Visible = true;
+          tppModeSeg.Visible = tppSlider.Visible = true;
+          tppModeSeg.SetBounds(Px(36), Px(y + 56), Px(220), Px(30));
           tppSlider.LabelWidth = 64;
-          tppSlider.SetBounds(Px(36), Px(y + 58), Px(746), Px(36));
-          tppApplyBtn.Text = "应用限制";
-          tppApplyBtn.SetBounds(Px(36), Px(y + 108), Px(114), Px(34));
-          tppClearBtn.SetBounds(Px(158), Px(y + 108), Px(92), Px(34));
-          tppResetBtn.SetBounds(Px(258), Px(y + 108), Px(72), Px(34));
-          y += 160 + 16;
+          tppSlider.SetBounds(Px(272), Px(y + 53), Px(510), Px(36));
+          tppResetBtn.SetBounds(Px(648), Px(y + 124), Px(58), Px(CompactBtnH));
+          tppApplyBtn.SetBounds(Px(712), Px(y + 124), Px(70), Px(CompactBtnH));
+          y += 168 + 16;
         } else {
           yTpp = -1;
-          tppSlider.Visible = tppApplyBtn.Visible = tppClearBtn.Visible = tppResetBtn.Visible = false;
+          tppModeSeg.Visible = tppSlider.Visible = tppApplyBtn.Visible = tppResetBtn.Visible = false;
         }
 
         if (hasFps) {
           yFps = y;
-          fpsSlider.Visible = fpsApplyBtn.Visible = fpsUnlimitBtn.Visible = fpsClearBtn.Visible = fpsResetBtn.Visible = true;
-          fpsSlider.LabelWidth = 84;
-          fpsSlider.SetBounds(Px(36), Px(y + 58), Px(746), Px(36));
-          fpsApplyBtn.Text = "应用限帧";
-          fpsApplyBtn.SetBounds(Px(36), Px(y + 108), Px(114), Px(34));
-          fpsUnlimitBtn.SetBounds(Px(158), Px(y + 108), Px(86), Px(34));
-          fpsClearBtn.SetBounds(Px(252), Px(y + 108), Px(86), Px(34));
-          fpsResetBtn.SetBounds(Px(346), Px(y + 108), Px(72), Px(34));
-          y += 160 + 16;
+          fpsModeSeg.Visible = fpsSlider.Visible = true;
+          fpsModeSeg.SetBounds(Px(36), Px(y + 56), Px(250), Px(30));
+          fpsSlider.LabelWidth = 76;
+          fpsSlider.SetBounds(Px(302), Px(y + 53), Px(480), Px(36));
+          fpsResetBtn.SetBounds(Px(648), Px(y + 124), Px(58), Px(CompactBtnH));
+          fpsApplyBtn.SetBounds(Px(712), Px(y + 124), Px(70), Px(CompactBtnH));
+          y += 168 + 16;
         } else {
           yFps = -1;
-          fpsSlider.Visible = fpsApplyBtn.Visible = fpsUnlimitBtn.Visible = fpsClearBtn.Visible = fpsResetBtn.Visible = false;
+          fpsModeSeg.Visible = fpsSlider.Visible = fpsApplyBtn.Visible = fpsResetBtn.Visible = false;
         }
       }
 
@@ -404,12 +457,13 @@ namespace OmenSuperHub {
       }
 
       totalHeight = Math.Max(674, y);
-      inner.Size = new Size(Px(816), Px(totalHeight));
+      inner.Size = new Size(Px(844), Px(totalHeight));
       scroller.ClampToBounds();
     }
 
     internal void OnTabActivated() {
       tabActive = true;
+      scroller?.FlashThumb();
       if (!displayEventHooked) {
         SystemEvents.DisplaySettingsChanged += OnDisplaySettingsChanged;
         displayEventHooked = true;
@@ -513,25 +567,31 @@ namespace OmenSuperHub {
 
         if (hasCpu) {
           if (!cpuDraftDirty && !cpuSlider.IsDragging) {
+            draftCpuCustom = next.CpuPowerWatts.HasValue;
             draftCpuWatts = next.CpuPowerWatts ?? (caps.CpuPowerDefault > 0 ? caps.CpuPowerDefault : 100);
+            cpuModeSeg.SetIndexSilent(draftCpuCustom ? 1 : 0);
             cpuSlider.SetValueSilent(draftCpuWatts);
           }
-          cpuSlider.Enabled = !locked;
+          cpuModeSeg.Enabled = !locked;
         }
         if (hasTpp) {
           if (!tppDraftDirty && !tppSlider.IsDragging) {
+            draftTppCustom = next.TppWatts.HasValue;
             draftTppWatts = next.TppWatts ?? Math.Max(caps.TppMin, Math.Min(caps.TppMax, caps.TppDefault));
+            tppModeSeg.SetIndexSilent(draftTppCustom ? 1 : 0);
             tppSlider.SetValueSilent(draftTppWatts);
           }
-          tppSlider.Enabled = !locked;
+          tppModeSeg.Enabled = !locked;
         }
         if (hasFps) {
           if (!fpsDraftDirty && !fpsSlider.IsDragging) {
-            int val = next.MaxFrameRate >= 0 ? next.MaxFrameRate : 0;
-            draftFpsIdx = FpsToIndex(val);
+            draftFpsMode = next.MaxFrameRate < 0 ? 0 : next.MaxFrameRate == 0 ? 1 : 2;
+            if (next.MaxFrameRate > 0) draftFpsIdx = FpsToCustomIndex(next.MaxFrameRate);
+            else if (draftFpsIdx < fpsMinCustomIdx) draftFpsIdx = FpsToCustomIndex(120);
+            fpsModeSeg.SetIndexSilent(draftFpsMode);
             fpsSlider.SetValueSilent(draftFpsIdx);
           }
-          fpsSlider.Enabled = !locked;
+          fpsModeSeg.Enabled = !locked;
         }
 
         tgpToggle.SetCheckedSilent(next.TgpOn);
@@ -557,33 +617,37 @@ namespace OmenSuperHub {
 
     void UpdateDraftButtons() {
       bool locked = !string.IsNullOrEmpty(snap?.PerfLockedReason);
-      bool hasCpuSet = snap?.CpuPowerWatts.HasValue == true;
-      cpuApplyBtn.Enabled = !locked && (cpuDraftDirty || !hasCpuSet);
-      cpuClearBtn.Enabled = !locked && hasCpuSet;
-      cpuResetBtn.Enabled = !locked && cpuDraftDirty;
+      var caps = actions?.Capabilities;
+      bool hasCpu = caps?.HasCpuPower == true;
+      bool hasTpp = caps?.HasTpp == true;
+      bool hasFps = frameRates.Length > 0;
 
-      bool hasTppSet = snap?.TppWatts.HasValue == true;
-      tppApplyBtn.Enabled = !locked && (tppDraftDirty || !hasTppSet);
-      tppClearBtn.Enabled = !locked && hasTppSet;
-      tppResetBtn.Enabled = !locked && tppDraftDirty;
+      cpuSlider.Enabled = hasCpu && !locked && draftCpuCustom;
+      cpuApplyBtn.Visible = cpuResetBtn.Visible = hasCpu && cpuDraftDirty;
+      cpuApplyBtn.Enabled = cpuResetBtn.Enabled = !locked && cpuDraftDirty;
 
-      bool hasFpsSet = snap != null && snap.MaxFrameRate >= 0;
-      fpsApplyBtn.Enabled = !locked && (fpsDraftDirty || !hasFpsSet);
-      fpsUnlimitBtn.Enabled = !locked && (snap == null || snap.MaxFrameRate != 0);
-      fpsClearBtn.Enabled = !locked && hasFpsSet;
-      fpsResetBtn.Enabled = !locked && fpsDraftDirty;
+      tppSlider.Enabled = hasTpp && !locked && draftTppCustom;
+      tppApplyBtn.Visible = tppResetBtn.Visible = hasTpp && tppDraftDirty;
+      tppApplyBtn.Enabled = tppResetBtn.Enabled = !locked && tppDraftDirty;
+
+      fpsSlider.Enabled = hasFps && !locked && draftFpsMode == 2;
+      fpsApplyBtn.Visible = fpsResetBtn.Visible = hasFps && fpsDraftDirty;
+      fpsApplyBtn.Enabled = fpsResetBtn.Enabled = !locked && fpsDraftDirty;
     }
 
     internal void RefreshTheme() {
       BackColor = Page;
-      ApplyScrollTheme(this);
       inner.BackColor = Page;
+      scroller?.RefreshTheme();
       foreach (Control c in inner.Controls) {
         c.BackColor = c == presetPicker ? Page : Card;
         c.Invalidate();
       }
       inner.Invalidate();
     }
+
+    public bool ForwardMouseWheel(int delta) => scroller != null && scroller.HandleMouseWheel(delta);
+    internal void ScrollToPx(int y) => scroller?.SetScrollImmediate(y);
 
     const int WmMouseWheel = 0x020A;
 
@@ -595,39 +659,30 @@ namespace OmenSuperHub {
       base.WndProc(ref m);
     }
 
-    protected override void OnScroll(ScrollEventArgs se) {
-      base.OnScroll(se);
-      scroller?.SyncExternal();
-    }
-
     protected override void OnMouseWheel(MouseEventArgs e) {
       if (IsDraggingSlider) return;
       if (scroller != null && scroller.HandleMouseWheel(e.Delta)) return;
       base.OnMouseWheel(e);
-      scroller?.InvalidateVisibleViewport();
     }
 
     void ApplyCpuDraft() {
       if (actions == null) return;
-      var res = actions.SetCpuPower(draftCpuWatts);
+      int? target = draftCpuCustom ? (int?)draftCpuWatts : null;
+      var res = actions.SetCpuPower(target);
       if (res.Ok) cpuDraftDirty = false;
-      SetFeedback(res, $"CPU 功耗上限已设为 {draftCpuWatts} W");
-      UpdateDraftButtons();
-    }
-
-    void ClearCpuLimit() {
-      if (actions == null) return;
-      var res = actions.SetCpuPower(null);
-      if (res.Ok) cpuDraftDirty = false;
-      SetFeedback(res, "已取消 CPU 功耗限制（改为「不设置」）");
+      SetFeedback(res, target.HasValue ? $"CPU 功耗上限已设为 {target.Value} W" : "CPU 功耗已改为「不设置」");
       UpdateDraftButtons();
     }
 
     void ResetCpuDraft() {
       cpuDraftDirty = false;
+      draftCpuCustom = snap?.CpuPowerWatts.HasValue == true;
       draftCpuWatts = snap?.CpuPowerWatts ?? (actions?.Capabilities?.CpuPowerDefault ?? 100);
       syncing = true;
-      try { cpuSlider.SetValueSilent(draftCpuWatts); } finally { syncing = false; }
+      try {
+        cpuModeSeg.SetIndexSilent(draftCpuCustom ? 1 : 0);
+        cpuSlider.SetValueSilent(draftCpuWatts);
+      } finally { syncing = false; }
       NotifyToast?.Invoke("已还原 CPU 功耗草稿", false, false, 2000);
       UpdateDraftButtons();
       inner.Invalidate();
@@ -635,26 +690,23 @@ namespace OmenSuperHub {
 
     void ApplyTppDraft() {
       if (actions == null) return;
-      var res = actions.SetTppPower(draftTppWatts);
+      int? target = draftTppCustom ? (int?)draftTppWatts : null;
+      var res = actions.SetTppPower(target);
       if (res.Ok) tppDraftDirty = false;
-      SetFeedback(res, $"TPP 联合功耗上限已设为 {draftTppWatts} W");
-      UpdateDraftButtons();
-    }
-
-    void ClearTppLimit() {
-      if (actions == null) return;
-      var res = actions.SetTppPower(null);
-      if (res.Ok) tppDraftDirty = false;
-      SetFeedback(res, "TPP 联合功耗已改为「不设置」");
+      SetFeedback(res, target.HasValue ? $"TPP 联合功耗上限已设为 {target.Value} W" : "TPP 联合功耗已改为「不设置」");
       UpdateDraftButtons();
     }
 
     void ResetTppDraft() {
       tppDraftDirty = false;
       var caps = actions?.Capabilities;
+      draftTppCustom = snap?.TppWatts.HasValue == true;
       draftTppWatts = snap?.TppWatts ?? (caps != null ? Math.Max(caps.TppMin, Math.Min(caps.TppMax, caps.TppDefault)) : 100);
       syncing = true;
-      try { tppSlider.SetValueSilent(draftTppWatts); } finally { syncing = false; }
+      try {
+        tppModeSeg.SetIndexSilent(draftTppCustom ? 1 : 0);
+        tppSlider.SetValueSilent(draftTppWatts);
+      } finally { syncing = false; }
       NotifyToast?.Invoke("已还原 TPP 草稿", false, false, 2000);
       UpdateDraftButtons();
       inner.Invalidate();
@@ -662,39 +714,24 @@ namespace OmenSuperHub {
 
     void ApplyFpsDraft() {
       if (actions == null) return;
-      int fps = IndexToFps(draftFpsIdx);
+      int fps = TargetFpsValue();
       var res = actions.SetMaxFrameRate(fps);
       if (res.Ok) fpsDraftDirty = false;
-      SetFeedback(res, fps > 0 ? $"GPU 最大帧率已设为 {fps} FPS" : "GPU 最大帧率已设为不限制");
-      UpdateDraftButtons();
-    }
-
-    void UnlimitFps() {
-      if (actions == null) return;
-      var res = actions.SetMaxFrameRate(0);
-      if (res.Ok) {
-        fpsDraftDirty = false;
-        draftFpsIdx = FpsToIndex(0);
-        syncing = true;
-        try { fpsSlider.SetValueSilent(draftFpsIdx); } finally { syncing = false; }
-      }
-      SetFeedback(res, "GPU 最大帧率已设为「不限制」");
-      UpdateDraftButtons();
-    }
-
-    void ClearFpsLimit() {
-      if (actions == null) return;
-      var res = actions.SetMaxFrameRate(-1);
-      if (res.Ok) fpsDraftDirty = false;
-      SetFeedback(res, "GPU 最大帧率已解除并改为「不设置」");
+      string msg = fps > 0 ? $"GPU 最大帧率已设为 {fps} FPS" : fps == 0 ? "GPU 最大帧率已设为「不限制」" : "GPU 最大帧率已改为「不设置」";
+      SetFeedback(res, msg);
       UpdateDraftButtons();
     }
 
     void ResetFpsDraft() {
       fpsDraftDirty = false;
-      draftFpsIdx = FpsToIndex(snap != null && snap.MaxFrameRate >= 0 ? snap.MaxFrameRate : 0);
+      int live = snap != null ? snap.MaxFrameRate : -1;
+      draftFpsMode = live < 0 ? 0 : live == 0 ? 1 : 2;
+      if (live > 0) draftFpsIdx = FpsToCustomIndex(live);
       syncing = true;
-      try { fpsSlider.SetValueSilent(draftFpsIdx); } finally { syncing = false; }
+      try {
+        fpsModeSeg.SetIndexSilent(draftFpsMode);
+        fpsSlider.SetValueSilent(draftFpsIdx);
+      } finally { syncing = false; }
       NotifyToast?.Invoke("已还原限帧草稿", false, false, 2000);
       UpdateDraftButtons();
       inner.Invalidate();
@@ -717,8 +754,9 @@ namespace OmenSuperHub {
         ? Strings.GfxUMAConfirm
         : $"确定将 BIOS 显卡模式切换为「{opt.Label}」？\n\n{opt.Desc}";
       string title = opt.ConfirmUma ? Strings.GfxUMATitle : "切换 BIOS 显卡模式";
-      if (MessageBox.Show(FindForm(), msg, title, MessageBoxButtons.YesNo,
-          opt.ConfirmUma ? MessageBoxIcon.Warning : MessageBoxIcon.Question) != DialogResult.Yes) {
+      if (StudioDialog.Show(FindForm(), msg, title, MessageBoxButtons.YesNo,
+          opt.ConfirmUma ? MessageBoxIcon.Warning : MessageBoxIcon.Question,
+          opt.ConfirmUma ? MessageBoxDefaultButton.Button2 : MessageBoxDefaultButton.Button1) != DialogResult.Yes) {
         return;
       }
       var res = actions.SetGfxMode(opt.Code);
@@ -739,157 +777,168 @@ namespace OmenSuperHub {
       else inner.Invalidate();
     }
 
+    void OnInnerMouseMove(object sender, MouseEventArgs e) {
+      float lx = e.X / dpi, ly = e.Y / dpi;
+      bool over = !gfxInfoRect.IsEmpty && gfxInfoRect.Contains(lx, ly);
+      if (over != hoverGfxInfo) {
+        hoverGfxInfo = over;
+        string wanted = over
+          ? "此处修改的是 HP BIOS 显卡模式（标准切换需重启生效）；在 Advanced Optimus 下可通过右下角 NVIDIA 热切换免重启改变运行时输出。超频、锁频、ICCMax 与 DB 专家项保留在系统托盘右键菜单。"
+          : "";
+        if (lastInnerTip != wanted) { lastInnerTip = wanted; tip.SetToolTip(inner, wanted); }
+        inner.Invalidate();
+      }
+    }
+
     void PaintInner(object sender, PaintEventArgs e) {
       var g = e.Graphics;
       Begin(g, dpi);
-      PaintSubPageMica(g, -AutoScrollPosition.Y / dpi, totalHeight);
+      PaintSubPageMica(g, scroller.ScrollY / dpi, totalHeight);
 
-      Label(g, "性能调校", 16, 16, 220, 42, 24, Ink, true);
-      Label(g, "管理 CPU / TPP / GPU 功耗策略、全局限帧以及 BIOS 显卡模式与实际输出。", 17, 58, 600, 24, 13, Muted);
+      Label(g, "性能调校", 16, 14, 220, 42, FontTitle, Ink, true);
+      Label(g, "管理 CPU / TPP / GPU 功耗策略、全局限帧以及 BIOS 显卡模式与实际输出。", 17, 58, 600, 24, FontBody, Muted);
 
       // Row 1 Left Card: CPU Power Limit (16, 96, 385, 256)
-      FluentCard(g, 16, 96, 385, 256, 8);
-      Icon(g, "cpu", Mint, 36, 118, 18);
-      Label(g, "CPU 功耗限制", 60, 111, 146, 32, 15, Ink, true);
+      FluentCard(g, 16, 96, 385, 256, CardRadius);
+      Icon(g, "cpu", Muted, 36, 118, 16);
+      Label(g, "CPU 功耗限制", 58, 112, 148, 28, FontCardTitle, Ink, true);
       string liveCpuW = snap?.Reading?.CpuPower != null ? $"实时 {snap.Reading.CpuPower.Value:0} W" : "实时 —";
-      Label(g, liveCpuW, 232, 112, 148, 30, 13, Muted, false, StringAlignment.Far, "Segoe UI");
+      Label(g, liveCpuW, 232, 112, 149, 28, FontCaption, Muted, false, StringAlignment.Far, "Segoe UI");
 
       bool hasCpu = actions?.Capabilities?.HasCpuPower == true;
       if (hasCpu) {
-        Label(g, "当前配置", 36, 156, 76, 26, 13, Soft);
-        string cfgText = snap?.CpuPowerWatts.HasValue == true ? $"{snap.CpuPowerWatts.Value} W" : "未设置";
-        Label(g, cfgText, 112, 156, 150, 26, 13.5f, Ink, true);
-        if (cpuDraftDirty) Badge(g, $"未应用 · {draftCpuWatts} W", 272, 158, Warn, Warn);
-        Label(g, "调整滑块仅修改草稿，点击「应用限制」后一次性下发。", 36, 192, 346, 24, 12, Soft);
-        Label(g, "「取消限制」仅清除 OSH 功耗设置，不会重置 BIOS。", 36, 266, 346, 20, 11.5f, Soft);
+        string cpuCur = snap?.CpuPowerWatts.HasValue == true ? $"当前生效：{snap.CpuPowerWatts.Value} W" : "当前生效：不设置";
+        Label(g, cpuCur, 36, 254, 345, 22, FontCaption, Muted);
+        if (cpuDraftDirty) {
+          using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 290, 381, 290);
+          Dot(g, Warn, 41, 318, 3.5f);
+          string dText = draftCpuCustom ? $"未应用 · {draftCpuWatts} W" : "未应用 · 不设置";
+          Label(g, dText, 51, 304, 190, CompactBtnH, FontCaption, Warn, false);
+        } else {
+          Label(g, "「不设置」仅清除 OSH 限制，不会重置 BIOS。", 36, 306, 345, 22, FontCaption, Soft);
+        }
       } else {
-        Label(g, "当前机型未暴露 CPU 功耗限制接口，此项不可用。", 36, 180, 346, 48, 13, Muted);
+        Label(g, "当前机型未暴露 CPU 功耗限制接口，此项不可用。", 36, 180, 345, 48, FontBody, Muted);
       }
 
-      // Row 1 Right Card: GPU Power (417, 96, 385, 256)
-      FluentCard(g, 417, 96, 385, 256, 8);
-      Icon(g, "gpu", Violet, 437, 118, 18);
-      Label(g, "GPU 功耗策略", 461, 111, 146, 32, 15, Ink, true);
+      // Row 1 Right Card: GPU Power (417, 96, 385, 256) — unified SettingsRow
+      FluentCard(g, 417, 96, 385, 256, CardRadius);
+      Icon(g, "gpu", Muted, 437, 118, 16);
+      Label(g, "GPU 功耗策略", 459, 112, 148, 28, FontCardTitle, Ink, true);
       string liveGpuW = snap?.Reading?.GpuPower != null ? $"实时 {snap.Reading.GpuPower.Value:0} W" : "实时 —";
-      Label(g, liveGpuW, 634, 112, 148, 30, 13, Muted, false, StringAlignment.Far, "Segoe UI");
+      Label(g, liveGpuW, 634, 112, 148, 28, FontCaption, Muted, false, StringAlignment.Far, "Segoe UI");
 
-      Label(g, "TGP 完整功耗", 437, 160, 220, 22, 13.5f, Ink);
-      Label(g, "释放独立显卡完整功耗上限", 437, 182, 260, 20, 12, Soft);
-      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 437, 210, 782, 210);
+      SettingsRow(g, 437, 152, 345, "TGP 完整功耗", "释放独立显卡完整功耗上限", 56, true, 56);
+      SettingsRow(g, 437, 210, 345, "PPAB 动态加速", "CPU 与 GPU 协同动态分配功耗", 56, true, 56);
+      SettingsRow(g, 437, 268, 345, "DState 档位", "低功耗档更省电安静", 184, false, 56);
 
-      Label(g, "PPAB 动态加速", 437, 218, 220, 22, 13.5f, Ink);
-      Label(g, "CPU 与 GPU 协同动态分配功耗", 437, 240, 260, 20, 12, Soft);
-      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 437, 270, 782, 270);
-
-      Label(g, "DState 档位", 437, 286, 150, 22, 13.5f, Ink);
-      Label(g, "低功耗档更省电安静", 437, 308, 160, 20, 12, Soft);
-
-      // Row 2 (Dynamic): TPP Concurrent TDP & GPU Max Frame Rate (2-column when both supported)
+      // Row 2 (Dynamic): TPP Concurrent TDP & GPU Max Frame Rate
       if (row2SideBySide) {
-        // Left Card: TPP (16, yTpp, 385, 184)
-        FluentCard(g, 16, yTpp, 385, 184, 8);
-        Icon(g, "perf", Mint, 34, yTpp + 20, 18);
-        Label(g, "TPP 联合功耗", 58, yTpp + 14, 150, 30, 15, Ink, true);
-        string tppCur = snap?.TppWatts.HasValue == true ? $"当前 {snap.TppWatts.Value} W" : "不设置";
-        float tw = BadgeWidth(g, tppCur, 150);
-        Badge(g, tppCur, 383 - tw, yTpp + 18, Blue, AccentText, 150);
+        // Left Card: TPP (16, yTpp, 385, 206)
+        FluentCard(g, 16, yTpp, 385, 206, CardRadius);
+        Icon(g, "perf", Muted, 36, yTpp + 22, 16);
+        Label(g, "TPP 联合功耗", 58, yTpp + 16, 150, 28, FontCardTitle, Ink, true);
+        string tppCur = snap?.TppWatts.HasValue == true ? $"{snap.TppWatts.Value} W" : "不设置";
+        Label(g, tppCur, 232, yTpp + 16, 149, 28, FontCaption, Muted, false, StringAlignment.Far, "Segoe UI");
 
         if (tppDraftDirty) {
-          Badge(g, $"未应用 · {draftTppWatts} W", 34, yTpp + 98, Warn, Warn, 164);
-          Label(g, "点击「应用限制」写入硬件", 204, yTpp + 98, 179, 22, 11.5f, Warn, false, StringAlignment.Far);
+          using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yTpp + 148, 381, yTpp + 148);
+          Dot(g, Warn, 41, yTpp + 176, 3.5f);
+          string dText = draftTppCustom ? $"未应用 · {draftTppWatts} W" : "未应用 · 不设置";
+          Label(g, dText, 51, yTpp + 162, 190, CompactBtnH, FontCaption, Warn, false);
         } else {
-          Label(g, "CPU + GPU 联合上限，「不设置」不重置 BIOS。", 34, yTpp + 98, 349, 22, 11.5f, Soft);
+          Label(g, "CPU + GPU 联合上限，「不设置」不重置 BIOS。", 36, yTpp + 164, 345, 22, FontCaption, Soft);
         }
 
-        // Right Card: GPU Max Frame Rate (417, yFps, 385, 184)
-        FluentCard(g, 417, yFps, 385, 184, 8);
-        Icon(g, "fast", Violet, 435, yFps + 20, 18);
-        Label(g, "GPU 最大帧率", 459, yFps + 14, 150, 30, 15, Ink, true);
+        // Right Card: GPU Max Frame Rate (417, yFps, 385, 206)
+        FluentCard(g, 417, yFps, 385, 206, CardRadius);
+        Icon(g, "fast", Muted, 437, yFps + 22, 16);
+        Label(g, "GPU 最大帧率", 459, yFps + 16, 150, 28, FontCardTitle, Ink, true);
         string fpsCur = snap == null || snap.MaxFrameRate < 0 ? "不设置"
           : (snap.MaxFrameRate == 0 ? "不限制" : $"{snap.MaxFrameRate} FPS");
-        float fw = BadgeWidth(g, fpsCur, 140);
-        Badge(g, fpsCur, 784 - fw, yFps + 18, Blue, AccentText, 140);
+        Label(g, fpsCur, 634, yFps + 16, 148, 28, FontCaption, Muted, false, StringAlignment.Far, "Segoe UI");
 
         if (fpsDraftDirty) {
-          int df = IndexToFps(draftFpsIdx);
-          string dPill = df > 0 ? $"未应用 · {df} FPS" : "未应用 · 不限制";
-          Badge(g, dPill, 435, yFps + 98, Warn, Warn, 172);
-          Label(g, "点击「应用」下发驱动", 612, yFps + 98, 172, 22, 11.5f, Warn, false, StringAlignment.Far);
+          using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 437, yFps + 148, 782, yFps + 148);
+          Dot(g, Warn, 442, yFps + 176, 3.5f);
+          int tf = TargetFpsValue();
+          string dText = tf > 0 ? $"未应用 · {tf} FPS" : tf == 0 ? "未应用 · 不限制" : "未应用 · 不设置";
+          Label(g, dText, 452, yFps + 162, 190, CompactBtnH, FontCaption, Warn, false);
         } else if (!string.IsNullOrEmpty(snap?.MaxFrameRateError)) {
-          float ew = Badge(g, "驱动异常", 435, yFps + 98, Danger, Danger, 90);
-          Label(g, snap.MaxFrameRateError, 435 + ew + 8, yFps + 98, 784 - (435 + ew + 8), 22, 11.5f, Danger);
+          float ew = Badge(g, "驱动异常", 437, yFps + 164, Danger, Danger, 90);
+          Label(g, snap.MaxFrameRateError, 437 + ew + 8, yFps + 164, 782 - (437 + ew + 8), 22, FontCaption, Danger);
         } else {
-          Label(g, "「不限制」下发 0；「不设置」本预设不覆盖。", 435, yFps + 98, 349, 22, 11.5f, Soft);
+          Label(g, "「不限制」下发 0；「不设置」本预设不覆盖。", 437, yFps + 164, 345, 22, FontCaption, Soft);
         }
       } else {
         if (yTpp >= 0) {
-          FluentCard(g, 16, yTpp, 786, 160, 8);
-          Icon(g, "perf", Mint, 36, yTpp + 20, 18);
-          Label(g, "TPP 联合功耗上限（CPU + GPU）", 60, yTpp + 14, 290, 30, 15, Ink, true);
-          string tppCur = snap?.TppWatts.HasValue == true ? $"当前：{snap.TppWatts.Value} W" : "当前：不设置";
-          float tw = BadgeWidth(g, tppCur, 180);
-          Badge(g, tppCur, 782 - tw, yTpp + 18, Blue, AccentText, 180);
+          FluentCard(g, 16, yTpp, SubPageCardW, 168, CardRadius);
+          Icon(g, "perf", Muted, 36, yTpp + 22, 16);
+          Label(g, "TPP 联合功耗上限（CPU + GPU）", 58, yTpp + 16, 290, 28, FontCardTitle, Ink, true);
+          string tppCur = snap?.TppWatts.HasValue == true ? $"当前 {snap.TppWatts.Value} W" : "当前 不设置";
+          Label(g, tppCur, 560, yTpp + 16, 222, 28, FontCaption, Muted, false, StringAlignment.Far);
           if (tppDraftDirty) {
-            string dPill = $"未应用 · {draftTppWatts} W";
-            float dw = BadgeWidth(g, dPill, 180);
-            Badge(g, dPill, 782 - tw - 8 - dw, yTpp + 18, Warn, Warn, 180);
+            using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yTpp + 110, 782, yTpp + 110);
+            Dot(g, Warn, 41, yTpp + 138, 3.5f);
+            string dText = draftTppCustom ? $"未应用 · {draftTppWatts} W" : "未应用 · 不设置";
+            Label(g, dText, 51, yTpp + 124, 360, CompactBtnH, FontCaption, Warn, false);
+          } else {
+            Label(g, "「不设置」表示停止由 OSH 主动下发联合功耗，不重置 BIOS 默认值。", 36, yTpp + 126, 746, 22, FontCaption, Soft);
           }
-          Label(g, "「不设置」表示停止由 OSH 主动下发联合功耗，不重置 BIOS 默认值。",
-            346, yTpp + 112, 436, 26, 12, Soft, false, StringAlignment.Far);
         }
 
         if (yFps >= 0) {
-          FluentCard(g, 16, yFps, 786, 160, 8);
-          Icon(g, "fast", Violet, 36, yFps + 20, 18);
-          Label(g, "GPU 最大帧率限制", 60, yFps + 14, 220, 30, 15, Ink, true);
-          string fpsCur = snap == null || snap.MaxFrameRate < 0 ? "当前：不设置"
-            : (snap.MaxFrameRate == 0 ? "当前：不限制" : $"当前：{snap.MaxFrameRate} FPS");
-          float fw = BadgeWidth(g, fpsCur, 180);
-          Badge(g, fpsCur, 782 - fw, yFps + 18, Blue, AccentText, 180);
+          FluentCard(g, 16, yFps, SubPageCardW, 168, CardRadius);
+          Icon(g, "fast", Muted, 36, yFps + 22, 16);
+          Label(g, "GPU 最大帧率限制", 58, yFps + 16, 220, 28, FontCardTitle, Ink, true);
+          string fpsCur = snap == null || snap.MaxFrameRate < 0 ? "当前 不设置"
+            : (snap.MaxFrameRate == 0 ? "当前 不限制" : $"当前 {snap.MaxFrameRate} FPS");
+          Label(g, fpsCur, 560, yFps + 16, 222, 28, FontCaption, Muted, false, StringAlignment.Far);
           if (fpsDraftDirty) {
-            int df = IndexToFps(draftFpsIdx);
-            string dPill = df > 0 ? $"未应用 · {df} FPS" : "未应用 · 不限制";
-            float dw = BadgeWidth(g, dPill, 180);
-            Badge(g, dPill, 782 - fw - 8 - dw, yFps + 18, Warn, Warn, 180);
+            using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yFps + 110, 782, yFps + 110);
+            Dot(g, Warn, 41, yFps + 138, 3.5f);
+            int tf = TargetFpsValue();
+            string dText = tf > 0 ? $"未应用 · {tf} FPS" : tf == 0 ? "未应用 · 不限制" : "未应用 · 不设置";
+            Label(g, dText, 51, yFps + 124, 360, CompactBtnH, FontCaption, Warn, false);
           } else if (!string.IsNullOrEmpty(snap?.MaxFrameRateError)) {
-            string errPill = "驱动下发异常";
-            float ew = BadgeWidth(g, errPill, 140);
-            Badge(g, errPill, 782 - fw - 8 - ew, yFps + 18, Danger, Danger, 140);
+            float ew = Badge(g, "驱动异常", 36, yFps + 126, Danger, Danger, 90);
+            Label(g, snap.MaxFrameRateError, 36 + ew + 8, yFps + 126, 746 - ew - 8, 22, FontCaption, Danger);
+          } else {
+            Label(g, "「不限制」下发 0；「不设置」解除限帧且本预设不覆盖。", 36, yFps + 126, 746, 22, FontCaption, Soft);
           }
-          bool hasFpsErr = !string.IsNullOrEmpty(snap?.MaxFrameRateError);
-          Label(g, hasFpsErr ? snap.MaxFrameRateError : "「不限制」下发 0；「不设置」解除限帧且本预设不覆盖",
-            426, yFps + 112, 356, 26, 12, hasFpsErr ? Danger : Soft, false, StringAlignment.Far);
         }
       }
 
       // Card 4: BIOS Graphics Mode & Live Runtime Panel Output
       int gfxCardH = gfxOptions.Count > 0 ? 338 : 164;
-      FluentCard(g, 16, yGfx, 786, gfxCardH, 8);
-      Icon(g, "overlay", Mint, 36, yGfx + 20, 18);
-      Label(g, "BIOS 显卡模式与实际输出", 60, yGfx + 14, 260, 30, 15, Ink, true);
+      FluentCard(g, 16, yGfx, SubPageCardW, gfxCardH, CardRadius);
+      Icon(g, "overlay", Muted, 36, yGfx + 22, 16);
+      Label(g, "BIOS 显卡模式与实际输出", 58, yGfx + 16, 198, 28, FontCardTitle, Ink, true);
+      float gfxTitleEnd = 58 + MeasureText(g, "BIOS 显卡模式与实际输出", FontCardTitle, true) + 8;
+      gfxInfoRect = new RectangleF(gfxTitleEnd - 3, yGfx + 20, 20, 20);
+      InfoGlyph(g, gfxTitleEnd, yGfx + 24, hoverGfxInfo);
 
       if (snap != null && snap.GfxModeCode >= 0) {
         string curGfx = "BIOS · " + snap.GfxModeLabel;
         float gw = BadgeWidth(g, curGfx, 240);
-        Badge(g, curGfx, 782 - gw, yGfx + 18, snap.GfxModeCode == 1 ? Success : Blue,
-          snap.GfxModeCode == 1 ? Success : AccentText, 240);
+        Badge(g, curGfx, 782 - gw, yGfx + 19, null, null, 240);
         if (snap.PendingGfxModeCode >= 0 && !string.IsNullOrEmpty(snap.PendingGfxModeLabel)) {
           string pend = "待重启 → " + snap.PendingGfxModeLabel;
           float pw2 = BadgeWidth(g, pend, 220);
-          Badge(g, pend, 782 - gw - 8 - pw2, yGfx + 18, Warn, Warn, 220);
+          Badge(g, pend, 782 - gw - 8 - pw2, yGfx + 19, Warn, Warn, 220);
         }
       }
 
       if (gfxOptions.Count > 0) {
-        Label(g, "此处修改的是 HP BIOS 显卡模式（标准切换需重启生效）；在 Advanced Optimus 下可通过 NVIDIA 热切换免重启改变运行时输出。",
-          36, yGfx + 50, 746, 32, 12, Muted);
+        Label(g, "切换 BIOS 显卡输出模式（标准切换需重启生效）；Advanced Optimus 支持免重启热切换。",
+          36, yGfx + 54, 746, 22, FontCaption, Muted);
 
         GfxModeOption activeOpt = null;
         if (snap != null) {
           foreach (var o in gfxOptions) if (o.Code == snap.GfxModeCode) { activeOpt = o; break; }
         }
         if (activeOpt != null) {
-          Label(g, "当前 BIOS 模式说明：" + activeOpt.Desc, 36, yGfx + 148, 746, 24, 12, Muted);
+          Label(g, activeOpt.Desc, 36, yGfx + 148, 746, 24, FontCaption, Soft);
         }
 
         using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yGfx + 182, 782, yGfx + 182);
@@ -898,20 +947,20 @@ namespace OmenSuperHub {
         using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yGfx + 272, 782, yGfx + 272);
         string statusLine = !string.IsNullOrEmpty(snap?.PerfLockedReason)
           ? "性能控制暂时锁定：" + snap.PerfLockedReason
-          : "提示：超频、锁频、ICCMax 与 DB 专家项继续保留在系统托盘右键「性能控制」菜单。";
+          : "超频、锁频、ICCMax 与 DB 专家项保留在托盘右键「性能控制」菜单。";
         Color statusColor = !string.IsNullOrEmpty(snap?.PerfLockedReason) ? Warn : Soft;
-        Label(g, statusLine, 36, yGfx + 286, hotSwitchBtn.Visible ? 534 : 746, 34, 12, statusColor);
+        Label(g, statusLine, 36, yGfx + 286, hotSwitchBtn.Visible ? 534 : 746, 32, FontCaption, statusColor);
       } else {
-        Label(g, "当前设备未检测到支持切换的 BIOS 双显卡模式（或仅配备集成显卡）。", 36, yGfx + 50, 746, 26, 12.5f, Muted);
+        Label(g, "当前设备未检测到支持切换的 BIOS 双显卡模式（或仅配备集成显卡）。", 36, yGfx + 50, 746, 26, FontCaption, Muted);
         PaintRuntimeRouteRow(g, yGfx + 84);
       }
     }
 
     void PaintRuntimeRouteRow(Graphics g, int y) {
-      Label(g, "内置屏实际输出", 36, y + 2, 118, 24, 13, Soft, true);
+      Label(g, "内置屏实际输出", 36, y + 2, 118, 24, FontCaption, Soft, false);
       if (routeLoading) {
         Dot(g, Blue, 162, y + 14, 4);
-        Label(g, "正在通过 Windows DisplayConfig 检测内置屏活动输出路径…", 174, y + 2, 500, 24, 13, Muted);
+        Label(g, "正在通过 Windows DisplayConfig 检测内置屏活动输出路径…", 174, y + 2, 500, 24, FontBody, Muted);
       } else if (routeSnap != null) {
         Color dotColor = routeSnap.Kind == DisplayRouteKind.Discrete ? Success
           : routeSnap.Kind == DisplayRouteKind.Integrated ? Blue : Warn;
@@ -919,14 +968,14 @@ namespace OmenSuperHub {
         string headline = routeSnap.Kind == DisplayRouteKind.PanelInactive || routeSnap.Kind == DisplayRouteKind.Unknown
           ? routeSnap.Summary
           : $"{routeSnap.GpuName}  ·  {routeSnap.Summary}";
-        Label(g, headline, 174, y + 1, 504, 24, 13, Ink, true);
+        Label(g, headline, 174, y + 1, 504, 24, FontBody, Ink, false);
         string sub = string.IsNullOrEmpty(routeSnap.Detail)
           ? (string.IsNullOrEmpty(routeSnap.UpdatedAt) ? "" : $"检测时间 {routeSnap.UpdatedAt}")
           : $"{routeSnap.Detail}" + (string.IsNullOrEmpty(routeSnap.UpdatedAt) ? "" : $"  ·  {routeSnap.UpdatedAt} 检测");
-        Label(g, sub, 174, y + 28, 504, 22, 11.5f, Soft);
+        Label(g, sub, 174, y + 28, 504, 22, FontCaption, Soft);
       } else {
         Dot(g, Soft, 162, y + 14, 4);
-        Label(g, "尚未检测，点击右侧「刷新检测」查询当前实际输出 GPU。", 174, y + 2, 500, 24, 12.5f, Soft);
+        Label(g, "尚未检测，点击右侧「刷新检测」查询当前实际输出 GPU。", 174, y + 2, 500, 24, FontCaption, Soft);
       }
     }
 

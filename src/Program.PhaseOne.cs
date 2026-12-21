@@ -48,6 +48,9 @@ namespace OmenSuperHub {
             case "layout":case "keys":case "backup":OpenPhaseTool(id);break;
             case "notice":PhaseTools.ToggleNotice(controlCenter,phaseStore,phaseNotice);NotifyControlStateChanged();break;
             case "theme":PhaseTools.ToggleTheme(controlCenter,phaseStore);break;
+            case "theme:system":PhaseTools.SetThemeMode(controlCenter,phaseStore,"system");break;
+            case "theme:light":PhaseTools.SetThemeMode(controlCenter,phaseStore,"light");break;
+            case "theme:dark":PhaseTools.SetThemeMode(controlCenter,phaseStore,"dark");break;
             case "move":MoveOverlay();break;
             case "curve":OpenCurveLibrary();NotifyControlStateChanged();break;
             case "style":ChooseOverlayStyle();break;
@@ -120,7 +123,7 @@ namespace OmenSuperHub {
             break;
           case "backup":
             if(libraryDialog!=null && !libraryDialog.IsDisposed || Application.OpenForms.Cast<Form>().Any(f=>f.Modal)) {
-              MessageBox.Show("请先关闭其他设置窗口，再打开备份与恢复。","OSH");return;
+              StudioDialog.Show(DialogOwner,"请先关闭其他设置窗口，再打开备份与恢复。","OSH",MessageBoxButtons.OK,MessageBoxIcon.Information);return;
             }
             if(SettingsBackup.ShowDialog(DialogOwner,false)) {
               restartAfterRestore=true;
@@ -150,7 +153,7 @@ namespace OmenSuperHub {
         Process.Start(new ProcessStartInfo { FileName=Application.ExecutablePath,
           WorkingDirectory=AppDomain.CurrentDomain.BaseDirectory, UseShellExecute=true });
       } catch(Exception ex) {
-        MessageBox.Show("设置已恢复，请手动启动 OSH。\n"+ex.Message,"OSH");
+        StudioDialog.Show(null,"设置已恢复，请手动启动 OSH。\n"+ex.Message,"OSH",MessageBoxButtons.OK,MessageBoxIcon.Warning);
       }
     }
 
@@ -200,15 +203,18 @@ namespace OmenSuperHub {
       var change=store.Value.Copy();
       change.ShowPreset=!change.ShowPreset;
       string error=store.Save(change);
-      if(error!=null)MessageBox.Show(owner,error,"预设提示",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+      if(error!=null)StudioDialog.Show(owner,error,"预设提示",MessageBoxButtons.OK,MessageBoxIcon.Warning);
       else if(!change.ShowPreset)notice.Clear();
     }
     internal static void ToggleTheme(IWin32Window owner,PhaseSettingsStore store) {
-      string next=StudioUi.IsLight?"dark":"light";
+      SetThemeMode(owner,store,StudioUi.IsLight?"dark":"light");
+    }
+    internal static void SetThemeMode(IWin32Window owner,PhaseSettingsStore store,string mode) {
+      string next=mode=="light"?"light":mode=="dark"?"dark":"system";
       var change=store.Value.Copy();
       change.Theme=next;
       string error=store.Save(change);
-      if(error!=null)MessageBox.Show(owner,error,"界面主题",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+      if(error!=null)StudioDialog.Show(owner,error,"界面主题",MessageBoxButtons.OK,MessageBoxIcon.Warning);
       else StudioUi.SetTheme(next);
     }
   }

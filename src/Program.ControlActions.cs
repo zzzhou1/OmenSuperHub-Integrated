@@ -5,6 +5,7 @@ using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
 using System.Windows.Forms;
+using Microsoft.Win32;
 using HP.Omen.Core.Common.NVidiaApi;
 using static HP.Omen.Core.Model.Device.Models.GraphicsSwitcherHelper;
 using static OmenSuperHub.GpuAppManager;
@@ -33,6 +34,8 @@ namespace OmenSuperHub {
     static string cachedCpuModel, cachedGpuModel;
     static string cachedOmenAppPathChecked;
     static bool cachedOmenAppAvailable;
+    static Dictionary<string, string> cachedPresetSubtitles;
+    static volatile bool presetSubtitlesDirty = true;
 
     internal static bool IsTrayUiSyncing => trayUiSyncDepth > 0;
     internal static bool IsFanCleaning => Volatile.Read(ref fanCleaningFlag) != 0;
@@ -62,6 +65,7 @@ namespace OmenSuperHub {
     }
 
     static void NotifyControlStateChanged() {
+      presetSubtitlesDirty = true;
       var handler = ControlStateChanged;
       if (handler == null || monitorClosing) return;
       var ctx = uiContext;
@@ -379,7 +383,7 @@ namespace OmenSuperHub {
 
       try {
         var dialogOwner = owner ?? DialogOwner;
-        if (MessageBox.Show(dialogOwner, Strings.CleanCreekConfirmMessage, Strings.CleanCreekTitle,
+        if (StudioDialog.Show(dialogOwner, Strings.CleanCreekConfirmMessage, Strings.CleanCreekTitle,
             MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK) {
           return CommandResult.Success("已取消风扇反转除尘");
         }
@@ -793,6 +797,65 @@ namespace OmenSuperHub {
       return items.ToArray();
     }
 
+    static string FormatPresetSubtitle(string presetName, string cpuPowerVal, string fanControlVal, string fanTableVal, string curveName) {
+      string powerTag = null;
+      if (!string.IsNullOrEmpty(cpuPowerVal) && cpuPowerVal != "null") {
+        if (cpuPowerVal == "max") powerTag = "满血";
+        else if (TryParseSuffixedInt(cpuPowerVal, " W", 5, 254, out int w)) powerTag = w + "W";
+      }
+      string fanTag;
+      if (!string.IsNullOrEmpty(fanControlVal) && fanControlVal.Contains("max")) {
+        fanTag = "狂暴";
+      } else if (!string.IsNullOrEmpty(fanControlVal) && TryParseSuffixedInt(fanControlVal, " RPM", 0, 12000, out int rpm)) {
+        fanTag = rpm + " RPM";
+      } else if (!string.IsNullOrEmpty(curveName)) {
+        fanTag = curveName.Trim();
+        if (!string.IsNullOrEmpty(presetName) && fanTag.Length > presetName.Length && fanTag.StartsWith(presetName, StringComparison.Ordinal)) {
+          string rest = fanTag.Substring(presetName.Length).TrimStart('·', ' ', '-', '/', '—');
+          if (!string.IsNullOrEmpty(rest)) fanTag = rest;
+        }
+      } else {
+        fanTag = fanTableVal == "silent" ? "静音" : fanTableVal == "custom" ? "自定义" : "降温";
+      }
+      return string.IsNullOrEmpty(powerTag) ? fanTag : $"{powerTag} · {fanTag}";
+    }
+
+    static Dictionary<string, string> GetCachedPresetSubtitles() {
+      if (!presetSubtitlesDirty && cachedPresetSubtitles != null) return cachedPresetSubtitles;
+      var map = new Dictionary<string, string>(CurveLibrary.Slots.Length);
+      CurveLibrary lib = null;
+      try { lib = ReadCurveLibraryFast(); } catch { }
+      foreach (string slot in CurveLibrary.Slots) {
+        string presetName = GetPresetDisplayName(slot);
+        string cPower = "null", fCtrl = "auto", fTbl = "cool";
+        string cName = null;
+        if (slot == currentPreset) {
+          cPower = cpuPower;
+          fCtrl = fanControl;
+          fTbl = fanTable;
+          cName = activeCurveName;
+        } else {
+          try {
+            using (RegistryKey key = Registry.CurrentUser.OpenSubKey($@"Software\OmenSuperHub\{slot}")) {
+              if (key != null) {
+                cPower = (string)key.GetValue("CpuPower", "null");
+                fCtrl = (string)key.GetValue("FanControl", "auto");
+                fTbl = (string)key.GetValue("FanTable", "cool");
+              }
+            }
+          } catch { }
+          try {
+            string bid = lib?.Binding(slot);
+            if (!string.IsNullOrEmpty(bid)) cName = lib.Find(bid)?.Name;
+          } catch { }
+        }
+        map[slot] = FormatPresetSubtitle(presetName, cPower, fCtrl, fTbl, cName);
+      }
+      cachedPresetSubtitles = map;
+      presetSubtitlesDirty = false;
+      return map;
+    }
+
     static IControlActions GetControlActions() {
       return liveControlActions ?? (liveControlActions = new LiveControlActions());
     }
@@ -875,6 +938,7 @@ namespace OmenSuperHub {
           CurrentPresetName = GetCurrentPresetDisplayName(),
           IsCustomPreset = IsCustomPreset(currentPreset),
           PresetNames = CurveLibrary.Slots.ToDictionary(k => k, GetPresetDisplayName),
+          PresetSubtitles = GetCachedPresetSubtitles(),
           FanMode = mode,
           ManualRpm = manualRpm,
           FanTable = fanTable,

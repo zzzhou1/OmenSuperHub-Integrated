@@ -2,6 +2,8 @@
 using System.Collections.Generic;
 using System.Drawing;
 using System.Drawing.Drawing2D;
+using System.Drawing.Imaging;
+using System.Drawing.Text;
 using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using static OmenSuperHub.StudioUi;
@@ -13,7 +15,7 @@ namespace OmenSuperHub {
     internal int OptionCount => items.Length;
     readonly ContextMenuStrip popup=new ContextMenuStrip {ShowImageMargin=false};
     int index=-1;
-    bool hover;
+    float hoverT;
     internal Func<string,string> Display=s=>s;
     internal event EventHandler SelectedIndexChanged;
     internal string SelectedItem {
@@ -56,40 +58,59 @@ namespace OmenSuperHub {
       FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;BackColor=Page;
       AccessibleRole=AccessibleRole.ComboBox;
       popup.Renderer=new StudioMenuRenderer();
+      popup.Font=MenuFont;
+      popup.Padding=new Padding(0,4,0,4);
       popup.HandleCreated+=(s,e)=>ApplySmallCorners(popup.Handle);
       for(int i=0;i<items.Length;i++){
         int option=i;popup.Items.Add("",null,(s,e)=>SelectedIndex=option);
       }
     }
-    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+    void AnimateHover(float target) {
+      if(!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"hover");
+        hoverT=target; Invalidate(); return;
+      }
+      float start=hoverT, elapsed=0f;
+      const float dur=0.083f;
+      StudioAnimator.Start(this,"hover",dt=>{
+        elapsed+=dt;
+        hoverT=start+(target-start)*StudioAnimator.EaseOutCubic(elapsed/dur);
+        Invalidate();
+        if(elapsed>=dur){hoverT=target;return false;}
+        return true;
+      });
+    }
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);AnimateHover(1f);}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);AnimateHover(0f);}
     protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);}
     protected override void OnClick(EventArgs e) {
       base.OnClick(e);
       popup.BackColor=Card;
-      popup.MinimumSize=new Size(Width,0);popup.Font=Font;
+      popup.Font=MenuFont;
+      popup.MinimumSize=new Size(Width,0);
       for(int i=0;i<items.Length;i++){
         var item=(ToolStripMenuItem)popup.Items[i];
+        item.Font=MenuFont;
         item.Text=Display(items[i]).Replace("&","&&");
         item.Checked=i==index;
         item.ForeColor=i==index?AccentText:Ink;
-        item.Padding=new Padding(12,7,12,7);
+        item.Padding=new Padding(12,6,14,6);
       }
-      popup.Show(this,new Point(0,Height));
+      popup.Show(this,new Point(0,Height+2));
     }
     protected override void OnPaint(PaintEventArgs e) {
       var g=e.Graphics;
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
       Begin(g,dpi);float w=Width/dpi,h=Height/dpi;
-      Box(g,1,1,w-2,h-2,6,!Enabled?ControlFillDisabled:hover?ControlFillHover:ControlFill);
-      if(Enabled)ControlEdge(g,1,1,w-2,h-2,6);
-      else Box(g,1,1,w-2,h-2,6,Color.Transparent,ControlStroke);
-      if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,6);
-      Label(g,Text,11,0,w-36,h,13,Enabled?Ink:TextDisabled);
+      Box(g,1,1,w-2,h-2,ControlRadius,!Enabled?ControlFillDisabled:StudioAnimator.LerpColor(ControlFill,ControlFillHover,hoverT));
+      if(Enabled)ControlEdge(g,1,1,w-2,h-2,ControlRadius);
+      else Box(g,1,1,w-2,h-2,ControlRadius,Color.Transparent,ControlStroke);
+      if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,ControlRadius);
+      Label(g,Text,11,0,w-36,h,FontBody,Enabled?Ink:TextDisabled);
       using(var p=new Pen(Enabled?Soft:TextDisabled,1.2f){StartCap=LineCap.Round,EndCap=LineCap.Round})
         g.DrawLines(p,new[]{new PointF(w-21,h/2-2),new PointF(w-16.5f,h/2+2.5f),new PointF(w-12,h/2-2)});
     }
-    protected override void Dispose(bool disposing){if(disposing)popup.Dispose();base.Dispose(disposing);}
+    protected override void Dispose(bool disposing){if(disposing){StudioAnimator.CancelAll(this);popup.Dispose();}base.Dispose(disposing);}
   }
 
   internal sealed class StudioMenuRenderer : ToolStripProfessionalRenderer {
@@ -108,14 +129,14 @@ namespace OmenSuperHub {
     protected override void OnRenderMenuItemBackground(ToolStripItemRenderEventArgs e) {
       var g=e.Graphics;
       g.SmoothingMode=SmoothingMode.AntiAlias;
-      var rect=new RectangleF(4,1,e.Item.Width-8,e.Item.Height-2);
+      var rect=new RectangleF(5,2,e.Item.Width-10,e.Item.Height-4);
       if(e.Item.Selected && e.Item.Enabled) {
         using(var path=Round(rect.X,rect.Y,rect.Width,rect.Height,4))
         using(var b=new SolidBrush(HoverFill)) g.FillPath(b,path);
       }
       if(e.Item is ToolStripMenuItem mi && mi.Checked) {
         float cy=e.Item.Height/2f;
-        using(var pill=Round(6,cy-8,3,16,1.5f))
+        using(var pill=Round(7,cy-7.5f,3,15,1.5f))
         using(var b=new SolidBrush(Mint)) g.FillPath(b,pill);
       }
     }
@@ -208,6 +229,8 @@ namespace OmenSuperHub {
     internal Func<int,string> Formatter;
     int current, gestureStart;
     bool hover,dragging,cleanRelease;
+    float dotR = 6f;
+    LayeredPillWindow dragBubble;
     internal bool IsDragging => dragging;
     internal event EventHandler ValueChanged;
     internal event Action BeginGesture,EndGesture;
@@ -244,15 +267,69 @@ namespace OmenSuperHub {
       dpi=scale;low=current=min;high=Math.Max(min+1,max);this.suffix=suffix;accent=color;
       DoubleBuffered=true;TabStop=true;BackColor=Card;Cursor=Cursors.Hand;AccessibleRole=AccessibleRole.Slider;
     }
-    float Track=>Math.Max(40,Width/dpi-(LabelWidth+16));
-    void Seek(int x){Value=low+(int)Math.Round((x/dpi-7)*(high-low)/Track);}
-    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+    float Track=>Math.Max(40,Width/dpi-(LabelWidth+22));
+    void Seek(int x){Value=low+(int)Math.Round((x/dpi-10)*(high-low)/Track);}
+    void AnimateDot(float target) {
+      if(!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"dot");
+        dotR=target; Invalidate(); return;
+      }
+      float start=dotR, elapsed=0f;
+      const float dur=0.10f;
+      StudioAnimator.Start(this,"dot",dt=>{
+        elapsed+=dt;
+        dotR=start+(target-start)*StudioAnimator.EaseOutCubic(elapsed/dur);
+        Invalidate();
+        if(elapsed>=dur){dotR=target;return false;}
+        return true;
+      });
+    }
+    void UpdateDragBubble() {
+      if(!dragging || !IsHandleCreated || !Visible) {
+        dragBubble?.HidePopup();
+        return;
+      }
+      string text=FormatText(current);
+      if(string.IsNullOrEmpty(text))return;
+      if(dragBubble==null || dragBubble.IsDisposed) dragBubble=new LayeredPillWindow();
+      float pad=7f;
+      float tw;
+      using(var gf=CreateGraphics()){Begin(gf,dpi);tw=MeasureText(gf,text,FontCaption,true,"Segoe UI");}
+      float pillW=Math.Max(48f,(float)Math.Ceiling(tw)+20f);
+      float pillH=26f;
+      int bmpW=Math.Max(16,(int)Math.Ceiling((pillW+pad*2f)*dpi));
+      int bmpH=Math.Max(16,(int)Math.Ceiling((pillH+pad*2f+3f)*dpi));
+      var bmp=new Bitmap(bmpW,bmpH,PixelFormat.Format32bppPArgb);
+      using(var g=Graphics.FromImage(bmp)) {
+        g.Clear(Color.Transparent);
+        Begin(g,dpi);
+        LayeredPillWindow.DrawSoftShadow(g,pad,pad,pillW,pillH,6f,5f,IsLight);
+        Color fill=IsLight?Hex(0xFFFFFF):Hex(0x323232);
+        Box(g,pad,pad,pillW,pillH,6f,fill,ControlStrokeEdge);
+        var st=g.Save();
+        g.ResetTransform();
+        g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+        using(var f=new Font("Segoe UI",(float)Math.Round(FontCaption*dpi),FontStyle.Bold,GraphicsUnit.Pixel))
+        using(var br=new SolidBrush(Ink))
+        using(var fmt=new StringFormat{Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center,FormatFlags=StringFormatFlags.NoWrap}) {
+          g.DrawString(text,f,br,new RectangleF(pad*dpi,pad*dpi,pillW*dpi,pillH*dpi),fmt);
+        }
+        g.Restore(st);
+      }
+      float thumbLogicalX=10f+Track*(current-low)/(high-low);
+      Point thumbScreen=PointToScreen(new Point((int)Math.Round(thumbLogicalX*dpi),(int)Math.Round((Height/dpi/2f-10f)*dpi)));
+      int sx=thumbScreen.X-bmpW/2;
+      int sy=thumbScreen.Y-(int)Math.Round(28f*dpi)-(int)Math.Round(pad*dpi);
+      var owner=FindForm();
+      dragBubble.Present(owner,bmp,new Point(sx,sy),255);
+    }
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;AnimateDot(dragging?5f:(Enabled?7f:6f));}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;AnimateDot(dragging?5f:6f);}
     protected override void OnMouseDown(MouseEventArgs e){
       HideFocusCues(this);
       base.OnMouseDown(e);
-      if(!Enabled || e.Button!=MouseButtons.Left || e.X/dpi>Track+16)return;
-      Focus();gestureStart=current;cleanRelease=false;Capture=true;dragging=true;BeginGesture?.Invoke();Seek(e.X);Invalidate();
+      if(!Enabled || e.Button!=MouseButtons.Left || e.X/dpi>Track+20)return;
+      Focus();gestureStart=current;cleanRelease=false;Capture=true;dragging=true;AnimateDot(5f);BeginGesture?.Invoke();Seek(e.X);UpdateDragBubble();Invalidate();
     }
     protected override void OnMouseWheel(MouseEventArgs e) {
       // Never modify hardware values via wheel; block page scroll while actively dragging a slider.
@@ -260,7 +337,7 @@ namespace OmenSuperHub {
       base.OnMouseWheel(e);
     }
     protected override void OnMouseMove(MouseEventArgs e){
-      base.OnMouseMove(e);if(Capture && e.Button==MouseButtons.Left)Seek(e.X);
+      base.OnMouseMove(e);if(Capture && e.Button==MouseButtons.Left){Seek(e.X);UpdateDragBubble();}
     }
     protected override void OnMouseUp(MouseEventArgs e){
       base.OnMouseUp(e);
@@ -268,6 +345,8 @@ namespace OmenSuperHub {
         cleanRelease=true;
         dragging=false;
         Capture=false;
+        dragBubble?.HidePopup();
+        AnimateDot(hover && Enabled?7f:6f);
         EndGesture?.Invoke();
         Committed?.Invoke(current);
         Invalidate();
@@ -281,6 +360,8 @@ namespace OmenSuperHub {
       dragging=false;
       cleanRelease=false;
       if(Capture)Capture=false;
+      dragBubble?.HidePopup();
+      AnimateDot(hover && Enabled?7f:6f);
       EndGesture?.Invoke();
       SetValueSilent(gestureStart);
       Cancelled?.Invoke();
@@ -320,14 +401,26 @@ namespace OmenSuperHub {
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
       Begin(g,dpi);
       Color c=Enabled?accent():TextDisabled;
-      float y=Height/dpi/2,x=8+Track*(current-low)/(high-low);
-      Box(g,8,y-2,Track,4,2,SliderRail);
-      if(x>8)Box(g,8,y-2,x-8,4,2,c);
-      if(Focused && ShowFocusCues) FocusRing(g,2,2,Track+12,Height/dpi-4,6);
-      Box(g,x-8,y-8,16,16,8,Enabled?ThumbFill:DisabledFill);
-      ControlEdge(g,x-8,y-8,16,16,8);
-      Dot(g,c,x,y,dragging?4f:hover && Enabled?6f:5f);
-      Label(g,FormatText(current),Track+15,0,LabelWidth,y*2,13,Enabled?Ink:TextDisabled,false,StringAlignment.Far,"Segoe UI");
+      float y=Height/dpi/2,x=10+Track*(current-low)/(high-low);
+      Box(g,10,y-2,Track,4,2,Enabled?SliderRail:TrackBg);
+      if(x>10)Box(g,10,y-2,x-10,4,2,c);
+      if(Focused && ShowFocusCues) FocusRing(g,2,2,Track+16,Height/dpi-4,ControlRadius);
+      Box(g,x-10,y-10,20,20,10,Enabled?ThumbFill:DisabledFill);
+      ControlEdge(g,x-10,y-10,20,20,10);
+      Dot(g,c,x,y,dotR);
+      Label(g,FormatText(current),Track+21,0,LabelWidth,y*2,FontBody,Enabled?Ink:TextDisabled,false,StringAlignment.Far,"Segoe UI");
+    }
+    protected override void OnVisibleChanged(EventArgs e) {
+      base.OnVisibleChanged(e);
+      if(!Visible) dragBubble?.HidePopup();
+    }
+    protected override void Dispose(bool disposing) {
+      if(disposing) {
+        StudioAnimator.CancelAll(this);
+        dragBubble?.Dispose();
+        dragBubble=null;
+      }
+      base.Dispose(disposing);
     }
   }
 
@@ -335,8 +428,8 @@ namespace OmenSuperHub {
   internal sealed class StudioSegmented : Control {
     readonly float dpi;
     string[] labels;
-    int selected, hoverIdx = -1;
-    float animPos;
+    int selected, hoverIdx = -1, lastHoverIdx = -1;
+    float animPos, hoverT;
     internal event Action<int> SelectionChanged;
     internal int SelectedIndex {
       get=>selected;
@@ -387,12 +480,31 @@ namespace OmenSuperHub {
       int idx=(int)((px/dpi-2)/seg);
       return idx>=0 && idx<labels.Length?idx:-1;
     }
+    void AnimateHover(float target) {
+      if(!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"hover");
+        hoverT=target; Invalidate(); return;
+      }
+      float start=hoverT, elapsed=0f;
+      const float dur=0.083f;
+      StudioAnimator.Start(this,"hover",dt=>{
+        elapsed+=dt;
+        hoverT=start+(target-start)*StudioAnimator.EaseOutCubic(elapsed/dur);
+        Invalidate();
+        if(elapsed>=dur){hoverT=target;return false;}
+        return true;
+      });
+    }
     protected override void OnMouseMove(MouseEventArgs e) {
       base.OnMouseMove(e);
       int h=Hit(e.X);
-      if(h!=hoverIdx){hoverIdx=h;Invalidate();}
+      if(h!=hoverIdx){
+        hoverIdx=h;
+        if(h>=0 && h!=selected){lastHoverIdx=h;AnimateHover(1f);}
+        else AnimateHover(0f);
+      }
     }
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);if(hoverIdx!=-1){hoverIdx=-1;Invalidate();}}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);if(hoverIdx!=-1){hoverIdx=-1;AnimateHover(0f);}}
     protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);}
     protected override void OnMouseClick(MouseEventArgs e) {
       base.OnMouseClick(e);
@@ -424,22 +536,28 @@ namespace OmenSuperHub {
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
       Begin(g,dpi);
       float w=Width/dpi,h=Height/dpi;
-      Box(g,1,1,w-2,h-2,6,SurfaceAlt,ControlStroke);
+      Box(g,1,1,w-2,h-2,ControlRadius+2,SegTrackFill,ControlStroke);
       if(labels.Length==0)return;
       float innerW=w-6, seg=innerW/labels.Length;
-      if(hoverIdx>=0 && hoverIdx<labels.Length && hoverIdx!=selected && Enabled) {
-        Box(g,3+hoverIdx*seg,3,seg,h-6,4,HoverFill);
+      int drawHover=hoverIdx>=0 && hoverIdx!=selected ? hoverIdx : (hoverT>0.01f && lastHoverIdx!=selected ? lastHoverIdx : -1);
+      if(drawHover>=0 && drawHover<labels.Length && Enabled && hoverT>0.01f) {
+        Color hf=StudioAnimator.LerpColor(Color.FromArgb(0,HoverFill),HoverFill,hoverT);
+        Box(g,3+drawHover*seg,3,seg,h-6,ControlRadius,hf);
       }
       if(selected>=0 && selected<labels.Length) {
         float pillX=3+Math.Max(0,Math.Min(labels.Length-1,animPos))*seg;
-        Box(g,pillX,3,seg,h-6,4,Selected,SelectedBorder);
+        Box(g,pillX,3,seg,h-6,ControlRadius,Enabled?SegPillFill:ControlFillDisabled);
+        if(Enabled) ControlEdge(g,pillX,3,seg,h-6,ControlRadius);
+        else Box(g,pillX,3,seg,h-6,ControlRadius,Color.Transparent,ControlStroke);
+        float indW=Math.Min(16f,Math.Max(10f,seg-14f));
+        Box(g,pillX+(seg-indW)/2f,h-5.8f,indW,2.6f,1.3f,Enabled?Mint:TextDisabled);
       }
       for(int i=0;i<labels.Length;i++) {
         float x=3+i*seg;
         bool isSel=i==selected;
-        Label(g,labels[i],x,3,seg,h-6,13,!Enabled?TextDisabled:isSel?AccentText:Ink,isSel,StringAlignment.Center);
+        Label(g,labels[i],x,1,seg,h-6.5f,FontBody,!Enabled?TextDisabled:isSel?Ink:Muted,false,StringAlignment.Center);
       }
-      if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,6);
+      if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,ControlRadius+2);
     }
     protected override void Dispose(bool disposing){if(disposing)StudioAnimator.CancelAll(this);base.Dispose(disposing);}
   }
@@ -452,7 +570,8 @@ namespace OmenSuperHub {
     readonly string[] slotKeys;
     readonly string[] slotNames;
     string currentKey, currentName = "—";
-    bool hover, down;
+    bool down;
+    float hoverT;
     internal bool IsMenuOpen => popup.Visible;
     internal event Action<string> PresetSelected;
 
@@ -465,6 +584,8 @@ namespace OmenSuperHub {
       BackColor = Page;
       AccessibleRole = AccessibleRole.ComboBox;
       popup.Renderer = new StudioMenuRenderer();
+      popup.Font = MenuFont;
+      popup.Padding = new Padding(0, 4, 0, 4);
       popup.HandleCreated += (s, e) => ApplySmallCorners(popup.Handle);
 
       slotKeys = CurveLibrary.Slots;
@@ -473,7 +594,7 @@ namespace OmenSuperHub {
       for (int i = 0; i < slotKeys.Length; i++) {
         string key = slotKeys[i];
         slotNames[i] = key;
-        var mi = new ToolStripMenuItem(key) { Padding = new Padding(14, 7, 16, 7) };
+        var mi = new ToolStripMenuItem(key) { Font = MenuFont, Padding = new Padding(14, 6, 16, 6) };
         mi.Click += (s, ev) => PresetSelected?.Invoke(key);
         menuItems[i] = mi;
         popup.Items.Add(mi);
@@ -494,8 +615,23 @@ namespace OmenSuperHub {
       if (changed) Invalidate();
     }
 
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = down = false; Invalidate(); }
+    void AnimateHover(float target) {
+      if (!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this, "hover");
+        hoverT = target; Invalidate(); return;
+      }
+      float start = hoverT, elapsed = 0f;
+      const float dur = 0.083f;
+      StudioAnimator.Start(this, "hover", dt => {
+        elapsed += dt;
+        hoverT = start + (target - start) * StudioAnimator.EaseOutCubic(elapsed / dur);
+        Invalidate();
+        if (elapsed >= dur) { hoverT = target; return false; }
+        return true;
+      });
+    }
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); AnimateHover(1f); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); down = false; AnimateHover(0f); }
     protected override void OnMouseDown(MouseEventArgs e) { HideFocusCues(this); base.OnMouseDown(e); down = true; Invalidate(); }
     protected override void OnMouseUp(MouseEventArgs e) { base.OnMouseUp(e); down = false; Invalidate(); }
 
@@ -503,10 +639,12 @@ namespace OmenSuperHub {
       base.OnClick(e);
       if (!Enabled || menuItems.Length == 0) return;
       popup.BackColor = Card;
+      popup.Font = MenuFont;
       popup.MinimumSize = new Size(Width, 0);
       for (int i = 0; i < menuItems.Length; i++) {
         bool isCur = slotKeys[i] == currentKey;
         var mi = menuItems[i];
+        mi.Font = MenuFont;
         mi.Text = slotNames[i].Replace("&", "&&");
         mi.Checked = isCur;
         mi.ForeColor = isCur ? AccentText : Ink;
@@ -519,39 +657,63 @@ namespace OmenSuperHub {
       using (var bg = new SolidBrush(BackColor)) g.FillRectangle(bg, ClientRectangle);
       Begin(g, dpi);
       float w = Width / dpi, h = Height / dpi;
-      Color fill = !Enabled ? ControlFillDisabled : down ? ControlFillPressed : hover ? ControlFillHover : Selected;
-      Color stroke = !Enabled ? ControlStroke : SelectedBorder;
-      Box(g, 1, 1, w - 2, h - 2, 16, fill, stroke);
-      if (Focused && ShowFocusCues) FocusRing(g, 1, 1, w - 2, h - 2, 16);
+      Color fill = !Enabled ? ControlFillDisabled : down ? ControlFillPressed : StudioAnimator.LerpColor(ControlFill, ControlFillHover, hoverT);
+      Box(g, 1, 1, w - 2, h - 2, ControlRadius, fill);
+      if (Enabled) ControlEdge(g, 1, 1, w - 2, h - 2, ControlRadius);
+      else Box(g, 1, 1, w - 2, h - 2, ControlRadius, Color.Transparent, ControlStroke);
+      if (Focused && ShowFocusCues) FocusRing(g, 1, 1, w - 2, h - 2, ControlRadius);
 
       string prefix = "当前预设 · ";
-      float prefixW = (float)Math.Ceiling(MeasureLabel(g, prefix, 12, false)) + 2;
-      float x = 14;
-      Label(g, prefix, x, 0, prefixW, h, 12, !Enabled ? TextDisabled : Muted);
+      float prefixW = (float)Math.Ceiling(MeasureLabel(g, prefix, FontCaption, false)) + 2;
+      float x = 12;
+      Label(g, prefix, x, 0, prefixW, h, FontCaption, !Enabled ? TextDisabled : Muted);
       float nameX = x + prefixW - 4;
       float nameW = Math.Max(20, w - nameX - 24);
-      Label(g, currentName, nameX, 0, nameW, h, 12.5f, !Enabled ? TextDisabled : AccentText, true);
+      Label(g, currentName, nameX, 0, nameW, h, FontBody, !Enabled ? TextDisabled : Ink, false);
 
-      using (var p = new Pen(!Enabled ? TextDisabled : AccentText, 1.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
+      using (var p = new Pen(!Enabled ? TextDisabled : Soft, 1.3f) { StartCap = LineCap.Round, EndCap = LineCap.Round })
         g.DrawLines(p, new[] { new PointF(w - 19, h / 2 - 2), new PointF(w - 14.5f, h / 2 + 2.5f), new PointF(w - 10, h / 2 - 2) });
     }
 
     protected override void Dispose(bool disposing) {
-      if (disposing) popup.Dispose();
+      if (disposing) { StudioAnimator.CancelAll(this); popup.Dispose(); }
       base.Dispose(disposing);
     }
   }
 
-  // Whole-row focusable Fluent 2 expander header for collapsible cards.
+  // Whole-row focusable Fluent 2 expander header for collapsible cards (120ms rotating chevron + 83ms hover fade).
   internal sealed class StudioExpanderHeader : Control {
     readonly float dpi;
-    bool hover, down;
+    bool down, expanded;
+    float hoverT, chevronAngle;
     internal string Title = "";
     internal string CollapsedHint = "";
     internal string BadgeText = "";
     internal Color? BadgeTint, BadgeInk;
     internal string MetaText = "";
-    internal bool Expanded;
+    internal bool Expanded {
+      get => expanded;
+      set {
+        if (expanded == value) return;
+        expanded = value;
+        float target = expanded ? 90f : 0f;
+        if (!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+          StudioAnimator.Cancel(this, "chevron");
+          chevronAngle = target;
+          Invalidate();
+          return;
+        }
+        float start = chevronAngle, elapsed = 0f;
+        const float dur = 0.12f;
+        StudioAnimator.Start(this, "chevron", dt => {
+          elapsed += dt;
+          chevronAngle = start + (target - start) * StudioAnimator.EaseOutCubic(elapsed / dur);
+          Invalidate();
+          if (elapsed >= dur) { chevronAngle = target; return false; }
+          return true;
+        });
+      }
+    }
     internal float RightReserve = 178; // Space reserved on right for sibling action buttons when expanded
     internal float CollapsedReserve = 108;
     internal event Action Toggled;
@@ -564,8 +726,24 @@ namespace OmenSuperHub {
       BackColor = Card;
     }
 
-    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); hover = true; Invalidate(); }
-    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); hover = down = false; Invalidate(); }
+    void AnimateHover(float target) {
+      if (!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this, "hover");
+        hoverT = target; Invalidate(); return;
+      }
+      float start = hoverT, elapsed = 0f;
+      const float dur = 0.083f;
+      StudioAnimator.Start(this, "hover", dt => {
+        elapsed += dt;
+        hoverT = start + (target - start) * StudioAnimator.EaseOutCubic(elapsed / dur);
+        Invalidate();
+        if (elapsed >= dur) { hoverT = target; return false; }
+        return true;
+      });
+    }
+
+    protected override void OnMouseEnter(EventArgs e) { base.OnMouseEnter(e); AnimateHover(1f); }
+    protected override void OnMouseLeave(EventArgs e) { base.OnMouseLeave(e); down = false; AnimateHover(0f); }
     protected override void OnMouseDown(MouseEventArgs e) {
       HideFocusCues(this);
       base.OnMouseDown(e);
@@ -598,37 +776,44 @@ namespace OmenSuperHub {
       using (var bg = new SolidBrush(Card)) g.FillRectangle(bg, ClientRectangle);
       Begin(g, dpi);
       float w = Width / dpi, h = Height / dpi;
-      if (hover || down) Box(g, 2, 2, w - 4, h - 4, 6, down ? ControlFillPressed : HoverFill);
+      if (down) Box(g, 2, 2, w - 4, h - 4, 6, ControlFillPressed);
+      else if (hoverT > 0.01f) Box(g, 2, 2, w - 4, h - 4, 6, StudioAnimator.LerpColor(Color.FromArgb(0, HoverFill), HoverFill, hoverT));
       if (Focused && ShowFocusCues) FocusRing(g, 2, 2, w - 4, h - 4, 6);
 
-      // Draw crisp vector chevron (right when collapsed, down when expanded)
+      // Draw crisp rotating vector chevron (0° right -> 90° down over 120ms)
+      var st = g.Save();
+      float cx = 20f, cy = h / 2f;
+      g.TranslateTransform(cx, cy);
+      g.RotateTransform(chevronAngle);
       using (var p = new Pen(Muted, 1.5f) { StartCap = LineCap.Round, EndCap = LineCap.Round, LineJoin = LineJoin.Round }) {
-        float cx = 20, cy = h / 2f;
-        if (Expanded)
-          g.DrawLines(p, new[] { new PointF(cx - 4, cy - 2), new PointF(cx, cy + 2.5f), new PointF(cx + 4, cy - 2) });
-        else
-          g.DrawLines(p, new[] { new PointF(cx - 2, cy - 4), new PointF(cx + 2.5f, cy), new PointF(cx - 2, cy + 4) });
+        g.DrawLines(p, new[] { new PointF(-2f, -4f), new PointF(2.5f, 0f), new PointF(-2f, 4f) });
       }
+      g.Restore(st);
 
-      float titleW = (float)Math.Ceiling(MeasureLabel(g, Title, 14.5f, true)) + 6;
-      Label(g, Title, 34, 0, titleW, h, 14.5f, Ink, true);
+      float titleW = (float)Math.Ceiling(MeasureLabel(g, Title, FontCardTitle, true)) + 6;
+      Label(g, Title, 34, 0, titleW, h, FontCardTitle, Ink, true);
 
       float rightEdge = w - (Expanded ? RightReserve : CollapsedReserve);
       float afterTitle = 34 + titleW + 4;
 
       if (!Expanded) {
         if (!string.IsNullOrEmpty(CollapsedHint) && rightEdge > afterTitle + 20)
-          Label(g, CollapsedHint, afterTitle, 1, rightEdge - afterTitle - 8, h, 12, Soft);
+          Label(g, CollapsedHint, afterTitle, 1, rightEdge - afterTitle - 8, h, FontCaption, Soft);
       } else {
         float badgeEnd = afterTitle;
         if (!string.IsNullOrEmpty(BadgeText) && rightEdge > afterTitle + 40) {
-          float bw = Badge(g, BadgeText, afterTitle, (h - 22) / 2f, BadgeTint ?? Blue, BadgeInk ?? AccentText, Math.Min(180, rightEdge - afterTitle - 8));
+          float bw = Badge(g, BadgeText, afterTitle, (h - 22) / 2f, BadgeTint, BadgeInk, Math.Min(180, rightEdge - afterTitle - 8));
           badgeEnd = afterTitle + bw + 8;
         }
         if (!string.IsNullOrEmpty(MetaText) && rightEdge > badgeEnd + 40) {
-          Label(g, MetaText, badgeEnd, 1, rightEdge - badgeEnd - 8, h, 12, Soft, false, StringAlignment.Far);
+          Label(g, MetaText, badgeEnd, 1, rightEdge - badgeEnd - 8, h, FontCaption, Soft, false, StringAlignment.Far);
         }
       }
+    }
+
+    protected override void Dispose(bool disposing) {
+      if (disposing) StudioAnimator.CancelAll(this);
+      base.Dispose(disposing);
     }
   }
 
@@ -656,6 +841,10 @@ namespace OmenSuperHub {
         if (fitsAll || atTop || atBottom) {
           Control p = Parent;
           while (p != null) {
+            if (p is IStudioWheelTarget wt) {
+              wt.ForwardMouseWheel(delta);
+              return;
+            }
             if (p is ScrollableControl sc && sc.AutoScroll && sc.IsHandleCreated) {
               SendMessage(sc.Handle, m.Msg, m.WParam, m.LParam);
               return;
@@ -668,110 +857,214 @@ namespace OmenSuperHub {
     }
   }
 
-  // Lightweight viewport-pinned Fluent 2 floating toast pill (success / info / error).
+  // Anti-aliased shadowed Fluent 2 floating toast pill backed by WS_EX_LAYERED + UpdateLayeredWindow.
+  // Eliminates jagged Region clipping and floats cleanly with soft 8px elevation shadow and fade/slide transitions.
   internal sealed class StudioToast : Control {
     readonly float dpi;
+    LayeredPillWindow popup;
+    Form trackedOwner;
     string message;
-    bool isError;
-    bool isWarn;
+    bool isError, isWarn, toastVisible, fadingOut;
     DateTime expiresAt;
+    int bmpW, bmpH;
+    float currentSlideY;
+    byte currentAlpha;
+    const float ShadowPad = 12f;
+
+    internal bool IsToastVisible => toastVisible;
+    internal Form PopupWindow => popup;
 
     internal StudioToast(float scale) {
       dpi = scale;
-      DoubleBuffered = true;
       TabStop = false;
       Visible = false;
+      Size = Size.Empty;
       SetStyle(ControlStyles.Selectable, false);
     }
 
-    int restPxY;
+    void HookOwner(Form owner) {
+      if (ReferenceEquals(trackedOwner, owner)) return;
+      UnhookOwner();
+      trackedOwner = owner;
+      if (trackedOwner != null) {
+        trackedOwner.LocationChanged += OnOwnerGeometryChanged;
+        trackedOwner.SizeChanged += OnOwnerGeometryChanged;
+        trackedOwner.VisibleChanged += OnOwnerVisibilityChanged;
+      }
+    }
+
+    void UnhookOwner() {
+      if (trackedOwner == null) return;
+      trackedOwner.LocationChanged -= OnOwnerGeometryChanged;
+      trackedOwner.SizeChanged -= OnOwnerGeometryChanged;
+      trackedOwner.VisibleChanged -= OnOwnerVisibilityChanged;
+      trackedOwner = null;
+    }
+
+    void OnOwnerGeometryChanged(object sender, EventArgs e) {
+      if (!toastVisible || trackedOwner == null || trackedOwner.IsDisposed) return;
+      if (trackedOwner.WindowState == FormWindowState.Minimized || !trackedOwner.Visible) {
+        popup?.HidePopup();
+        return;
+      }
+      popup?.RepositionAndFade(ComputeScreenPos(currentSlideY), currentAlpha);
+    }
+
+    void OnOwnerVisibilityChanged(object sender, EventArgs e) {
+      if (!toastVisible || trackedOwner == null || trackedOwner.IsDisposed) return;
+      if (!trackedOwner.Visible || trackedOwner.WindowState == FormWindowState.Minimized) {
+        HideToast();
+      }
+    }
+
+    Point ComputeScreenPos(float extraYLogical) {
+      Control host = Parent;
+      if (host == null || host.IsDisposed || !host.IsHandleCreated) return Point.Empty;
+      int areaLeft = (int)Math.Round(188 * dpi);
+      int areaW = Math.Max(bmpW, host.ClientSize.Width - areaLeft);
+      int localX = areaLeft + (areaW - bmpW) / 2;
+      int localY = host.ClientSize.Height - bmpH - (int)Math.Round((18f - ShadowPad - extraYLogical) * dpi);
+      return host.PointToScreen(new Point(localX, localY));
+    }
+
+    Bitmap RenderToastBitmap() {
+      Control host = Parent;
+      float textW;
+      using (var g = (host != null && !host.IsDisposed ? host.CreateGraphics() : CreateGraphics()))
+      using (var f = new Font("Microsoft YaHei UI", (float)Math.Round(12.5f * dpi), FontStyle.Regular, GraphicsUnit.Pixel)) {
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        textW = g.MeasureString(message ?? "", f, PointF.Empty, StringFormat.GenericDefault).Width / dpi;
+      }
+      int maxW = host != null ? Math.Max(260, (int)(host.ClientSize.Width / dpi) - 216) : 540;
+      float pillW = (float)Math.Min(maxW, Math.Max(148, Math.Ceiling(textW) + 46));
+      float pillH = 36f;
+      bmpW = Math.Max(32, (int)Math.Ceiling((pillW + ShadowPad * 2f) * dpi));
+      bmpH = Math.Max(32, (int)Math.Ceiling((pillH + ShadowPad * 2f + 4f) * dpi));
+
+      var bmp = new Bitmap(bmpW, bmpH, PixelFormat.Format32bppPArgb);
+      using (var g = Graphics.FromImage(bmp)) {
+        g.Clear(Color.Transparent);
+        Begin(g, dpi);
+        LayeredPillWindow.DrawSoftShadow(g, ShadowPad, ShadowPad, pillW, pillH, 18f, 8f, IsLight);
+        Color accent = isError ? Danger : isWarn ? Warn : Success;
+        Color fill = IsLight ? Hex(0xFFFFFF) : Hex(0x323232);
+        Color stroke = isError ? Color.FromArgb(140, Danger) : isWarn ? Color.FromArgb(140, Warn) : ControlStrokeEdge;
+        Box(g, ShadowPad, ShadowPad, pillW, pillH, 18f, fill, stroke);
+        Dot(g, accent, ShadowPad + 16f, ShadowPad + pillH / 2f, 4f);
+
+        var st = g.Save();
+        g.ResetTransform();
+        g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+        using (var f = new Font("Microsoft YaHei UI", (float)Math.Round(12.5f * dpi), FontStyle.Regular, GraphicsUnit.Pixel))
+        using (var br = new SolidBrush(isError ? Danger : Ink))
+        using (var fmt = new StringFormat {
+          Alignment = StringAlignment.Near,
+          LineAlignment = StringAlignment.Center,
+          Trimming = StringTrimming.EllipsisCharacter,
+          FormatFlags = StringFormatFlags.NoWrap
+        }) {
+          g.DrawString(message ?? "", f, br,
+            new RectangleF((ShadowPad + 27f) * dpi, ShadowPad * dpi, Math.Max(10f, (pillW - 36f) * dpi), pillH * dpi), fmt);
+        }
+        g.Restore(st);
+      }
+      return bmp;
+    }
 
     internal void ShowMessage(string text, bool error = false, bool warn = false, int durationMs = 3500) {
       if (string.IsNullOrWhiteSpace(text)) { HideToast(); return; }
-      bool wasVisible = Visible;
+      var owner = FindForm();
+      if (owner == null || owner.IsDisposed || !owner.Visible || owner.WindowState == FormWindowState.Minimized) return;
+      HookOwner(owner);
+
+      bool wasVisible = toastVisible && !fadingOut;
       message = text.Trim();
       isError = error;
       isWarn = warn;
+      fadingOut = false;
+      toastVisible = true;
       expiresAt = DateTime.UtcNow.AddMilliseconds(Math.Max(1200, durationMs));
-      ResizeToFit();
-      Visible = true;
-      BringToFront();
-      if (!wasVisible && StudioAnimator.AnimationsEnabled && Parent != null && Parent.Visible) {
-        int slide = Math.Max(6, (int)Math.Round(10 * dpi));
-        int startY = restPxY + slide;
-        Top = startY;
+
+      if (popup == null || popup.IsDisposed) popup = new LayeredPillWindow();
+      var bmp = RenderToastBitmap();
+      StudioAnimator.Cancel(this, "toast-anim");
+
+      if (!wasVisible && StudioAnimator.AnimationsEnabled) {
+        currentSlideY = 10f;
+        currentAlpha = 1;
+        popup.Present(owner, bmp, ComputeScreenPos(currentSlideY), currentAlpha);
         float elapsed = 0f;
-        const float dur = 0.14f;
-        StudioAnimator.Start(this, "toast-in", dt => {
-          if (!Visible || IsDisposed) return false;
+        const float dur = 0.145f;
+        StudioAnimator.Start(this, "toast-anim", dt => {
+          if (!toastVisible || fadingOut || IsDisposed || owner.IsDisposed || !owner.Visible) return false;
           elapsed += dt;
           float p = StudioAnimator.EaseOutCubic(elapsed / dur);
-          Top = (int)Math.Round(startY + (restPxY - startY) * p);
-          if (elapsed >= dur) { Top = restPxY; return false; }
+          currentSlideY = 10f * (1f - p);
+          currentAlpha = (byte)Math.Max(1, Math.Min(255, (int)Math.Round(255f * p)));
+          popup.RepositionAndFade(ComputeScreenPos(currentSlideY), currentAlpha);
+          if (elapsed >= dur) {
+            currentSlideY = 0f;
+            currentAlpha = 255;
+            popup.RepositionAndFade(ComputeScreenPos(0f), 255);
+            return false;
+          }
           return true;
         });
       } else {
-        StudioAnimator.Cancel(this, "toast-in");
-        Top = restPxY;
+        currentSlideY = 0f;
+        currentAlpha = 255;
+        popup.Present(owner, bmp, ComputeScreenPos(0f), 255);
       }
-      Invalidate();
     }
 
     internal void HideToast() {
-      StudioAnimator.Cancel(this, "toast-in");
+      StudioAnimator.Cancel(this, "toast-anim");
+      fadingOut = false;
+      toastVisible = false;
       message = null;
-      if (Visible) Visible = false;
+      popup?.HidePopup();
     }
 
     internal void CheckExpire() {
-      if (Visible && DateTime.UtcNow >= expiresAt) HideToast();
+      if (!toastVisible || fadingOut || DateTime.UtcNow < expiresAt) return;
+      if (!StudioAnimator.AnimationsEnabled || popup == null || popup.IsDisposed) {
+        HideToast();
+        return;
+      }
+      fadingOut = true;
+      float elapsed = 0f;
+      const float dur = 0.18f;
+      byte startA = currentAlpha;
+      StudioAnimator.Start(this, "toast-anim", dt => {
+        if (!fadingOut || IsDisposed || popup == null || popup.IsDisposed) return false;
+        elapsed += dt;
+        float p = StudioAnimator.EaseOutCubic(elapsed / dur);
+        currentAlpha = (byte)Math.Max(0, Math.Min(255, (int)Math.Round(startA * (1f - p))));
+        currentSlideY = 4f * p;
+        if (elapsed >= dur || currentAlpha == 0) {
+          HideToast();
+          return false;
+        }
+        popup.RepositionAndFade(ComputeScreenPos(currentSlideY), currentAlpha);
+        return true;
+      });
     }
 
     internal void RefreshTheme() {
-      if (Visible) Invalidate();
-    }
-
-    void ResizeToFit() {
-      if (Parent == null) return;
-      float textW;
-      using (var g = CreateGraphics()) {
-        Begin(g, dpi);
-        textW = MeasureLabel(g, message ?? "", 12.5f, false);
-      }
-      int maxW = Math.Max(240, (int)(Parent.ClientSize.Width / dpi) - 220);
-      int logicalW = (int)Math.Min(maxW, Math.Max(140, Math.Ceiling(textW) + 48));
-      int logicalH = 34;
-      int pxW = (int)Math.Round(logicalW * dpi);
-      int pxH = (int)Math.Round(logicalH * dpi);
-      int areaLeft = (int)Math.Round(188 * dpi);
-      int areaW = Math.Max(pxW, Parent.ClientSize.Width - areaLeft);
-      int pxX = areaLeft + (areaW - pxW) / 2;
-      restPxY = Parent.ClientSize.Height - pxH - (int)Math.Round(18 * dpi);
-      SetBounds(pxX, restPxY, pxW, pxH);
-      using (var path = Round(0, 0, pxW, pxH, 16 * dpi)) {
-        var old = Region;
-        Region = new Region(path);
-        old?.Dispose();
-      }
+      if (!toastVisible || fadingOut || string.IsNullOrEmpty(message) || popup == null || popup.IsDisposed) return;
+      var owner = FindForm();
+      if (owner == null || owner.IsDisposed || !owner.Visible) return;
+      popup.Present(owner, RenderToastBitmap(), ComputeScreenPos(currentSlideY), currentAlpha);
     }
 
     protected override void Dispose(bool disposing) {
-      if (disposing) StudioAnimator.CancelAll(this);
+      if (disposing) {
+        StudioAnimator.CancelAll(this);
+        UnhookOwner();
+        popup?.Dispose();
+        popup = null;
+      }
       base.Dispose(disposing);
-    }
-
-    protected override void OnPaint(PaintEventArgs e) {
-      if (string.IsNullOrEmpty(message)) return;
-      var g = e.Graphics;
-      using (var bg = new SolidBrush(Parent?.BackColor ?? Page)) g.FillRectangle(bg, ClientRectangle);
-      Begin(g, dpi);
-      float w = Width / dpi, h = Height / dpi;
-      Color accent = isError ? Danger : isWarn ? Warn : Success;
-      Color fill = IsLight ? Hex(0xFFFFFF) : Hex(0x323232);
-      Color stroke = isError ? Danger : isWarn ? Warn : SelectedBorder;
-      Box(g, 1, 1, w - 2, h - 2, 16, fill, stroke);
-      Dot(g, accent, 16, h / 2f, 4f);
-      Label(g, message, 26, 0, w - 34, h, 12.5f, isError ? Danger : Ink, false);
     }
   }
 }

@@ -296,6 +296,7 @@
     <Compile Include="StudioUi.cs" />
     <Compile Include="StudioMotion.cs" />
     <Compile Include="StudioInputs.cs" />
+    <Compile Include="StudioDialogs.cs" />
     <Compile Include="ControlContracts.cs" />
     <Compile Include="DisplayRouteProbe.cs" />
     <Compile Include="CenterTrend.cs" />

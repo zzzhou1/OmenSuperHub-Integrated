@@ -90,7 +90,9 @@ namespace OmenSuperHub {
     }
 
     static string themeMode="system";
+    static bool lastEffectiveLight=IsLight;
     internal static event Action ThemeChanged;
+    internal static event Action ThemeModeChanged;
 
     internal static string ThemeMode => themeMode;
     internal static bool IsLight => themeMode=="light" || (themeMode=="system" && !SystemPrefersDark());
@@ -107,9 +109,22 @@ namespace OmenSuperHub {
 
     internal static void SetTheme(string mode) {
       string next=mode=="light"?"light":mode=="dark"?"dark":"system";
+      bool modeChanged=themeMode!=next;
       bool wasLight=IsLight;
       themeMode=next;
-      if(IsLight!=wasLight)ThemeChanged?.Invoke();
+      bool nowLight=IsLight;
+      lastEffectiveLight=nowLight;
+      if(nowLight!=wasLight)ThemeChanged?.Invoke();
+      if(modeChanged || nowLight!=wasLight)ThemeModeChanged?.Invoke();
+    }
+
+    internal static void SyncSystemTheme() {
+      if(themeMode!="system")return;
+      bool nowLight=IsLight;
+      if(nowLight==lastEffectiveLight)return;
+      lastEffectiveLight=nowLight;
+      ThemeChanged?.Invoke();
+      ThemeModeChanged?.Invoke();
     }
 
     internal static string ToggleTheme() {
@@ -118,7 +133,9 @@ namespace OmenSuperHub {
       return next;
     }
 
-    // Apply Win11 immersive dark/light title bar, rounded corners, and DWM Mica backdrop.
+    static int ToColorRef(Color c) => c.R | (c.G << 8) | (c.B << 16);
+
+    // Apply Win11 immersive dark/light title bar, rounded corners, and exact Page-matched caption color (no Mica seam).
     internal static void ApplyWindowChrome(Form window) {
       if(window==null || window.IsDisposed || !window.IsHandleCreated || SystemInformation.HighContrast)return;
       try {
@@ -126,8 +143,12 @@ namespace OmenSuperHub {
         DwmSetWindowAttribute(window.Handle,20,ref dark,sizeof(int));
         int corner=2; // DWMWCP_ROUND
         DwmSetWindowAttribute(window.Handle,33,ref corner,sizeof(int));
-        int mica=2; // DWMSBT_MAINWINDOW (Win11 22H2+ native Mica)
-        DwmSetWindowAttribute(window.Handle,38,ref mica,sizeof(int));
+        int backdrop=1; // DWMSBT_NONE so caption matches opaque Page canvas seamlessly
+        DwmSetWindowAttribute(window.Handle,38,ref backdrop,sizeof(int));
+        int captionColor=ToColorRef(Page);
+        DwmSetWindowAttribute(window.Handle,35,ref captionColor,sizeof(int)); // DWMWA_CAPTION_COLOR (Win11 22000+)
+        int textColor=ToColorRef(Ink);
+        DwmSetWindowAttribute(window.Handle,36,ref textColor,sizeof(int)); // DWMWA_TEXT_COLOR
         ApplyScrollTheme(window);
       } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
     }
@@ -135,7 +156,7 @@ namespace OmenSuperHub {
     internal static void ApplySmallCorners(IntPtr handle) {
       if(handle==IntPtr.Zero || SystemInformation.HighContrast)return;
       try {
-        int corner=3; // DWMWCP_ROUNDSMALL
+        int corner=2; // DWMWCP_ROUND (Win11 native 8px popup/menu corners)
         DwmSetWindowAttribute(handle,33,ref corner,sizeof(int));
       } catch(DllNotFoundException){} catch(EntryPointNotFoundException){}
     }
@@ -178,18 +199,48 @@ namespace OmenSuperHub {
     internal static Color Soft => IsLight?Hex(0x8A8A8A):Hex(0x9A9A9A);
     internal static Color TextDisabled => IsLight?Hex(0x9E9E9E):Hex(0x707070);
 
+    // Unified Fluent 2 typography, spacing, and sizing scale tokens.
+    internal const float FontTitle     = 26f;
+    internal const float FontCardTitle = 15f;
+    internal const float FontBody      = 13.5f;
+    internal const float FontCaption   = 12f;
+    internal const float FontMetric    = 32f;
+    internal const float FontSmall     = 11f;
+
+    internal const int CardPadX        = 20;
+    internal const int CardPadTop      = 16;
+    internal const int CardHeaderH     = 32;
+    internal const int CardHeaderGap   = 12;
+    internal const int ControlRadius   = 4;
+    internal const int CardRadius      = 8;
+    internal const int BtnHeight       = 32;
+    internal const int CompactBtnH     = 28;
+    internal const int SubPageCardW    = 786;
+
+    // Explicit YaHei UI menu font so popup menus never inherit legacy SimSun DefaultFont on Chinese Windows.
+    internal static readonly Font MenuFont = new Font("Microsoft YaHei UI", 9.5f, FontStyle.Regular, GraphicsUnit.Point);
+
     // Accent & semantic tokens.
     internal static Color Mint => IsLight?Hex(0x005FB8):Hex(0x60CDFF);
     internal static Color AccentHover => IsLight?Color.FromArgb(230,0,95,184):Color.FromArgb(230,96,205,255);
     internal static Color AccentPressed => IsLight?Color.FromArgb(204,0,95,184):Color.FromArgb(204,96,205,255);
     internal static Color AccentEdge => IsLight?Color.FromArgb(102,0,0,0):Color.FromArgb(36,0,0,0);
-    internal static Color AccentDisabled => IsLight?Color.FromArgb(56,0,0,0):Color.FromArgb(40,255,255,255);
-    internal static Color AccentDisabledInk => IsLight?Color.White:Color.FromArgb(135,255,255,255);
+    internal static Color AccentDisabled => IsLight?Color.FromArgb(22,0,0,0):Color.FromArgb(20,255,255,255);
+    internal static Color AccentDisabledInk => TextDisabled;
     internal static Color AccentInk => IsLight?Color.White:Hex(0x000000);
     internal static Color AccentText => IsLight?Hex(0x003E92):Hex(0x99EBFF);
     internal static Color Success => IsLight?Hex(0x0F7B0F):Hex(0x6CCB5F);
     internal static Color Violet => IsLight?Hex(0x6B5CE7):Hex(0xB4A0FF);
     internal static Color Blue => Mint;
+    // Neutral status badge & dedicated data-visualization colors (decoupled from UI interactive accent).
+    internal static Color BadgeNeutralFill => IsLight?Color.FromArgb(12,0,0,0):Color.FromArgb(16,255,255,255);
+    internal static Color BadgeNeutralInk => IsLight?Hex(0x606060):Muted;
+    internal static Color DataCpu => IsLight?Hex(0x0067C0):Hex(0x60CDFF);
+    internal static Color DataGpu => IsLight?Hex(0x6B5CE7):Hex(0xB4A0FF);
+    internal static Color DataFan => IsLight?Hex(0x0F7B6C):Hex(0x4CC9B0);
+    internal static Color DataRam => IsLight?Hex(0x8E56D8):Hex(0xC29FFA);
+    internal static Color SegTrackFill => IsLight?Color.FromArgb(7,0,0,0):Color.FromArgb(32,0,0,0);
+    internal static Color SegPillFill => IsLight?Hex(0xFFFFFF):Color.FromArgb(22,255,255,255);
     internal static Color Selected => IsLight?Hex(0xE7F1FA):Hex(0x27343E);
     internal static Color SelectedBorder => IsLight?Hex(0x8ABAE4):Hex(0x4D9CC4);
     internal static Color RailHover => IsLight?Hex(0xEAEAEA):Hex(0x2D2D2D);
@@ -534,23 +585,138 @@ namespace OmenSuperHub {
       }
     }
 
-    // Draw a subtle Fluent 2 status pill directly onto a graphics surface (with optional max width clamping).
+    // Draw a subtle Fluent 2 status pill directly onto a graphics surface (neutral by default; semantic tint only when passed).
     internal static float Badge(Graphics g,string text,float x,float y,Color? tint=null,Color? textInk=null,float maxWidth=0) {
       float w=BadgeWidth(g,text,maxWidth);
-      Box(g,x,y,w,22,11,Color.FromArgb(IsLight?26:41,tint??Mint));
-      Label(g,text,x+4,y,Math.Max(8,w-8),22,12,textInk??AccentText,false,StringAlignment.Center);
+      bool neutral=!tint.HasValue && !textInk.HasValue;
+      Color fill=neutral?BadgeNeutralFill:Color.FromArgb(IsLight?26:38,tint??Mint);
+      Color ink=neutral?BadgeNeutralInk:(textInk??tint??AccentText);
+      Box(g,x,y,w,22,11,fill);
+      Label(g,text,x+4,y,Math.Max(8,w-8),22,FontCaption,ink,false,StringAlignment.Center);
       return w;
+    }
+
+    // Standard Win11 Fluent 2 Settings Row: left title + optional 1-line caption, optional bottom hairline divider.
+    // Returns the logical X coordinate right after the title so callers can optionally place an inline info glyph or badge.
+    internal static float SettingsRow(Graphics g,float x,float y,float width,string title,string desc,
+        float rightReserve=0,bool dividerBelow=false,float rowHeight=56) {
+      float textW=Math.Max(60,width-rightReserve-(rightReserve>0?16:0));
+      if(string.IsNullOrEmpty(desc)) {
+        Label(g,title,x,y,textW,rowHeight,FontBody,Ink,false);
+      } else {
+        float topPad=Math.Max(6,(rowHeight-42)/2f);
+        Label(g,title,x,y+topPad,textW,22,FontBody,Ink,false);
+        Label(g,desc,x,y+topPad+22,textW,20,FontCaption,Soft,false);
+      }
+      if(dividerBelow) {
+        using(var p=new Pen(Divider,Hair(g))) g.DrawLine(p,x,y+rowHeight,x+width,y+rowHeight);
+      }
+      return x+Math.Min(textW,(float)Math.Ceiling(MeasureText(g,title,FontBody,false)))+6;
+    }
+
+    // Inline subtle Fluent info glyph (E946) used for optional hover tooltips.
+    internal static void InfoGlyph(Graphics g,float x,float y,bool hover=false) {
+      Icon(g,"info",hover?Mint:Soft,x,y,13);
+    }
+
+    // Crisp 270-degree circular arc gauge for compact telemetry cards (e.g., Fan RPM load).
+    internal static void DrawArcGauge(Graphics g,float cx,float cy,float radius,float thickness,float fraction,
+        Color fillColor,string centerText,string subText=null) {
+      float frac=Math.Max(0f,Math.Min(1f,fraction));
+      var rect=new RectangleF(cx-radius,cy-radius,radius*2f,radius*2f);
+      using(var trackPen=new Pen(TrackBg,thickness){StartCap=LineCap.Round,EndCap=LineCap.Round})
+        g.DrawArc(trackPen,rect,135f,270f);
+      if(frac>0.005f) {
+        using(var valPen=new Pen(fillColor,thickness){StartCap=LineCap.Round,EndCap=LineCap.Round})
+          g.DrawArc(valPen,rect,135f,270f*frac);
+      }
+      if(!string.IsNullOrEmpty(centerText)) {
+        float textY=string.IsNullOrEmpty(subText)?cy-9f:cy-11f;
+        Label(g,centerText,cx-radius+2,textY,radius*2f-4,18,12.5f,Ink,true,StringAlignment.Center,"Segoe UI");
+      }
+      if(!string.IsNullOrEmpty(subText)) {
+        Label(g,subText,cx-radius+2,cy+5f,radius*2f-4,14,10f,Soft,false,StringAlignment.Center,"Segoe UI");
+      }
     }
 
     internal static void Dot(Graphics g,Color c,float x,float y,float r) {
       using(var b=new SolidBrush(c))g.FillEllipse(b,x-r,y-r,r*2,r*2);
     }
 
-    // Monoline Fluent icons on a 20 x 20 grid with pixel-snapped origin and consistent crisp stroke weight.
+    static readonly string GlyphFace =
+      FontFamily.Families.Any(f=>f.Name=="Segoe Fluent Icons") ? "Segoe Fluent Icons" :
+      FontFamily.Families.Any(f=>f.Name=="Segoe MDL2 Assets") ? "Segoe MDL2 Assets" : null;
+
+    static string ResolveFluentGlyph(string name) {
+      switch(name) {
+        case "home":     return "\uE80F";
+        case "settings": return "\uE713";
+        case "history":  return "\uE81C";
+        case "keys":     return "\uE765";
+        case "perf":     return "\uEC4A";
+        case "fast":     return "\uE945";
+        case "eye":      return "\uE890";
+        case "pause":    return "\uE769";
+        case "play":     return "\uE768";
+        case "check":    return "\uE73E";
+        case "external": return "\uE8A7";
+        case "sun":
+        case "daily":    return "\uE706";
+        case "moon":     return "\uE708";
+        case "info":     return "\uE946";
+        case "warn":     return "\uE7BA";
+        case "error":    return "\uEA39";
+        case "question": return "\uE897";
+        case "edit":     return "\uE70F";
+        case "undo":     return "\uE7A7";
+        case "redo":     return "\uE7A6";
+        case "arrow":    return "\uE72A";
+        case "more":     return "\uE712";
+        case "backup":   return "\uE7B8";
+        case "office":   return "\uE821";
+        case "game":     return "\uE7FC";
+        case "move":     return "\uE759";
+        default:         return null;
+      }
+    }
+
+    static bool TryDrawFluentGlyph(Graphics g,string name,Color color,float x,float y,float size) {
+      if(GlyphFace==null)return false;
+      string glyph=ResolveFluentGlyph(name);
+      if(glyph==null)return false;
+      if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
+        float pxSize=size*sy;
+        float pxX=(float)Math.Round(x*sx+tx);
+        float pxY=(float)Math.Round(y*sy+ty);
+        float pxW=(float)Math.Round(size*sx);
+        float pxH=(float)Math.Round(size*sy);
+        var f=GetCachedFont(GlyphFace,pxSize,FontStyle.Regular,out bool owned);
+        var st=g.Save();
+        try {
+          g.ResetTransform();
+          g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
+          using(var br=new SolidBrush(color))
+          using(var fmt=new StringFormat(StringFormat.GenericTypographic){
+            Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center,
+            FormatFlags=StringFormatFlags.NoWrap|StringFormatFlags.NoClip
+          }) {
+            g.DrawString(glyph,f,br,new RectangleF(pxX-2f,pxY-1.5f,pxW+4f,pxH+4f),fmt);
+          }
+        } finally {
+          g.Restore(st);
+          if(owned)f.Dispose();
+        }
+        return true;
+      }
+      return false;
+    }
+
+    // Native Segoe Fluent Icons (Win11) with unified 1.45px monoline vector fallback for hardware glyphs.
     internal static void Icon(Graphics g,string name,Color color,float x,float y,float size=20) {
+      if(TryDrawFluentGlyph(g,name,color,x,y,size))return;
       float px=Hair(g);
       var state=g.Save();g.TranslateTransform(Snap(x,px),Snap(y,px));g.ScaleTransform(size/20f,size/20f);
-      using(var p=new Pen(color,1.25f*20f/size){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}) {
+      using(var p=new Pen(color,1.45f*20f/size){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round}) {
         void Line(params int[] v) {
           var pts=new Point[v.Length/2];for(int i=0;i<pts.Length;i++)pts[i]=new Point(v[i*2],v[i*2+1]);
           g.DrawLines(p,pts);
@@ -600,6 +766,9 @@ namespace OmenSuperHub {
           case "edit":Line(3,17,4,13,14,3,17,6,7,16,3,17);Line(12,5,15,8);break;
           case "external":Line(7,13,16,4);Line(10,4,16,4,16,10);Line(14,13,14,16,4,16,4,6,7,6);break;
           case "info":g.DrawEllipse(p,2,2,16,16);Line(10,9,10,14);Dot(g,color,10,6.2f,0.9f);break;
+          case "warn":Line(10,2,18,17,2,17,10,2);Line(10,7,10,12);Dot(g,color,10,14.5f,0.9f);break;
+          case "error":g.DrawEllipse(p,2,2,16,16);Line(7,7,13,13);Line(13,7,7,13);break;
+          case "question":g.DrawEllipse(p,2,2,16,16);g.DrawArc(p,7,5.5f,6,5.5f,190,210);Line(10,11,10,13);Dot(g,color,10,15f,0.9f);break;
         }
       }
       g.Restore(state);
@@ -628,10 +797,12 @@ namespace OmenSuperHub {
     }
   }
 
-  // Non-interactive Fluent 2 status pill badge (clearly distinct from clickable links).
+  // Non-interactive Fluent 2 status pill badge (neutral by default; pass Tint/TextInk for semantic emphasis).
   internal sealed class StudioBadge : Control {
     readonly float dpi;
     internal StringAlignment Align=StringAlignment.Far;
+    internal Color? Tint { get; set; }
+    internal Color? TextInk { get; set; }
     internal StudioBadge(float scale,string text) {
       dpi=scale;Text=text;DoubleBuffered=true;TabStop=false;BackColor=StudioUi.Page;
     }
@@ -644,17 +815,20 @@ namespace OmenSuperHub {
       float pillW=Math.Min(w,BadgeWidth(g,Text));
       float x=Align==StringAlignment.Far?Math.Max(0,w-pillW):Align==StringAlignment.Center?Math.Max(0,(w-pillW)/2):0;
       float y=(h-22)/2;
-      Box(g,x,y,pillW,22,11,Color.FromArgb(IsLight?26:41,Mint));
-      Label(g,Text,x+4,y,Math.Max(8,pillW-8),22,12,AccentText,false,StringAlignment.Center);
+      bool neutral=!Tint.HasValue && !TextInk.HasValue;
+      Color fill=neutral?BadgeNeutralFill:Color.FromArgb(IsLight?26:38,Tint??Mint);
+      Color ink=neutral?BadgeNeutralInk:(TextInk??Tint??AccentText);
+      Box(g,x,y,pillW,22,11,fill);
+      Label(g,Text,x+4,y,Math.Max(8,pillW-8),22,FontCaption,ink,false,StringAlignment.Center);
     }
   }
 
-  // Fluent 2 ToggleSwitch: 40x20 pill, smooth animated knob glide + hover expansion, Win11 focus ring.
+  // Fluent 2 ToggleSwitch: 40x20 pill, smooth animated knob glide + 83ms hover expansion, Win11 focus ring.
   internal sealed class StudioToggle : CheckBox {
     readonly float dpi;
-    bool hover;
     bool silentToggle;
     float animT;
+    float hoverT;
     internal StudioToggle(float scale){dpi=scale;DoubleBuffered=true;Cursor=Cursors.Hand;}
     internal void SetCheckedSilent(bool value) {
       if(Checked==value)return;
@@ -663,6 +837,24 @@ namespace OmenSuperHub {
       silentToggle=true;
       try{Checked=value;}finally{silentToggle=false;}
       Invalidate();
+    }
+    void AnimateHover(float target) {
+      if(!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"hover");
+        hoverT=target;
+        Invalidate();
+        return;
+      }
+      float start=hoverT, elapsed=0f;
+      const float dur=0.083f;
+      StudioAnimator.Start(this,"hover",dt=>{
+        elapsed+=dt;
+        float p=StudioAnimator.EaseOutCubic(elapsed/dur);
+        hoverT=start+(target-start)*p;
+        Invalidate();
+        if(elapsed>=dur){hoverT=target;return false;}
+        return true;
+      });
     }
     protected override void OnCheckedChanged(EventArgs e){
       float target=Checked?1f:0f;
@@ -684,16 +876,16 @@ namespace OmenSuperHub {
       }
       if(!silentToggle)base.OnCheckedChanged(e);
     }
-    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;Invalidate();}
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);AnimateHover(1f);}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);AnimateHover(0f);}
     protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);}
     protected override void OnPaint(PaintEventArgs e) {
       var g=e.Graphics;
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
-      Begin(g,dpi);float h=Height/dpi, cy=h/2, kr=hover?7f:6f;
+      Begin(g,dpi);float h=Height/dpi, cy=h/2, kr=6f+hoverT;
       float t=Math.Max(0f,Math.Min(1f,animT));
-      Color onFill=hover?AccentHover:Mint;
-      Color offFill=hover?ControlFillHover:Color.FromArgb(0,onFill);
+      Color onFill=StudioAnimator.LerpColor(Mint,AccentHover,hoverT);
+      Color offFill=StudioAnimator.LerpColor(Color.FromArgb(0,ControlFillHover),ControlFillHover,hoverT);
       Color pillFill=StudioAnimator.LerpColor(offFill,onFill,t);
       Color? border=t<0.95f?Color.FromArgb((int)Math.Round(StrongStroke.A*(1f-t)),StrongStroke):(Color?)null;
       Box(g,1,cy-10,40,20,10,pillFill,border);
@@ -721,7 +913,9 @@ namespace OmenSuperHub {
 
   internal sealed class StudioButton : Button {
     internal string Glyph;
-    internal bool FlatRail, Primary, Profile, Switch, Keycaps, ExternalMark;
+    internal string Subtitle;
+    internal bool FlatRail, Primary, Profile, Keycaps, ExternalMark, CheckChip;
+    internal bool Switch { get; set; }
     internal Color? Swatch;
     internal Func<StudioButton,RectangleF?> ExternalRailPill;
     bool active;
@@ -751,22 +945,41 @@ namespace OmenSuperHub {
         });
       }
     }
-    bool hover,down;
+    bool down;
+    float hoverT;
     readonly float dpi;
     internal StudioButton(float scale,string text,string glyph,Action click) {
       dpi=scale;Text=text;Glyph=glyph;Cursor=Cursors.Hand;
       FlatStyle=FlatStyle.Flat;FlatAppearance.BorderSize=0;BackColor=StudioUi.Page;
       UseVisualStyleBackColor=false;DoubleBuffered=true;if(click!=null)Click+=(s,e)=>click();
     }
-    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;Invalidate();}
-    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);down=hover=false;Invalidate();}
+    void AnimateHover(float target) {
+      if(!IsHandleCreated || !Visible || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this,"hover");
+        hoverT=target;
+        Invalidate();
+        return;
+      }
+      float start=hoverT, elapsed=0f;
+      const float dur=0.083f;
+      StudioAnimator.Start(this,"hover",dt=>{
+        elapsed+=dt;
+        float p=StudioAnimator.EaseOutCubic(elapsed/dur);
+        hoverT=start+(target-start)*p;
+        Invalidate();
+        if(elapsed>=dur){hoverT=target;return false;}
+        return true;
+      });
+    }
+    protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);AnimateHover(1f);}
+    protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);down=false;AnimateHover(0f);}
     protected override void OnMouseDown(MouseEventArgs e){HideFocusCues(this);base.OnMouseDown(e);down=true;Invalidate();}
     protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
     protected override void OnPaint(PaintEventArgs e) {
       var g=e.Graphics;
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
       StudioUi.Begin(g,dpi);
-      float w=Width/dpi,h=Height/dpi, r=Profile?8:6;
+      float w=Width/dpi,h=Height/dpi, r=Profile?CardRadius:ControlRadius;
 
       if(Swatch.HasValue) {
         Color fill=Swatch.Value;
@@ -779,15 +992,15 @@ namespace OmenSuperHub {
           Box(g,2,2,w-4,h-4,r,fill,CardStroke);
         }
         if(Focused && ShowFocusCues) FocusRing(g,2,2,w-4,h-4,r);
-        Label(g,Text,4,0,w-8,h,13,ink,false,StringAlignment.Center,"Segoe UI");
+        Label(g,Text,4,0,w-8,h,FontBody,ink,false,StringAlignment.Center,"Segoe UI");
         return;
       }
 
       if(FlatRail) {
         bool navSel=Active && !Switch;
-        Color fill=navSel?RailActive:(hover && Enabled?RailHover:BackColor);
+        Color fill=navSel?RailActive:(Enabled && hoverT>0.01f?StudioAnimator.LerpColor(BackColor,RailHover,hoverT):BackColor);
         Color ink=!Enabled?TextDisabled:Ink;
-        if(fill!=BackColor) Box(g,1,1,w-2,h-2,6,fill);
+        if(fill!=BackColor) Box(g,1,1,w-2,h-2,ControlRadius,fill);
         if(ExternalRailPill!=null) {
           var pill=ExternalRailPill(this);
           if(pill.HasValue && pill.Value.Height>0.5f)
@@ -795,12 +1008,12 @@ namespace OmenSuperHub {
         } else if(navSel) {
           Box(g,2,h/2-8,3,16,1.5f,Mint);
         }
-        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,6);
+        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,ControlRadius);
         bool icon=!string.IsNullOrEmpty(Glyph);
         if(icon) StudioUi.Icon(g,Glyph,navSel?Mint:(Switch?Muted:ink),15,(h-16)/2,16);
         float start=icon?40:12;
         float rightPad=Switch?50:ExternalMark?24:6;
-        Label(g,Text,start,0,w-start-rightPad,h,13,ink,false,StringAlignment.Near);
+        Label(g,Text,start,0,w-start-rightPad,h,FontBody,ink,false,StringAlignment.Near);
         if(ExternalMark) StudioUi.Icon(g,"external",Soft,w-22,(h-12)/2,12);
         if(Switch) {
           float sx=w-42, cy=h/2;
@@ -813,61 +1026,128 @@ namespace OmenSuperHub {
         return;
       }
 
+      // Multi-select chip: neutral Fluent 2 surface + explicit 16x16 checkbox indicator (never blue-washed).
+      if(CheckChip) {
+        Color chipFill=!Enabled?ControlFillDisabled:down?ControlFillPressed:StudioAnimator.LerpColor(ControlFill,ControlFillHover,hoverT);
+        Color chipInk=!Enabled?TextDisabled:Ink;
+        Box(g,1,1,w-2,h-2,ControlRadius,chipFill);
+        if(Enabled) ControlEdge(g,1,1,w-2,h-2,ControlRadius);
+        else Box(g,1,1,w-2,h-2,ControlRadius,Color.Transparent,ControlStroke);
+        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,ControlRadius);
+        float bx=10, by=(h-16)/2f;
+        if(Active) {
+          Color cbFill=!Enabled?AccentDisabled:Mint;
+          Color cbCheck=!Enabled?TextDisabled:AccentInk;
+          Box(g,bx,by,16,16,4,cbFill);
+          using(var cp=new Pen(cbCheck,1.6f){StartCap=LineCap.Round,EndCap=LineCap.Round,LineJoin=LineJoin.Round})
+            g.DrawLines(cp,new[]{new PointF(bx+3.8f,by+8.3f),new PointF(bx+6.8f,by+11.3f),new PointF(bx+12.3f,by+5.0f)});
+        } else {
+          Box(g,bx,by,16,16,4,Color.Transparent,!Enabled?ControlStroke:StrongStroke);
+        }
+        float txtSize=w<126?12f:FontBody;
+        Label(g,Text,32,0,Math.Max(16,w-38),h,txtSize,chipInk,false,StringAlignment.Near);
+        return;
+      }
+
+      // Primary action / preset card: neutral elevated surface; selected uses subtle accent wash + 28x28 solid accent icon badge (zero blue outline).
+      if(Profile) {
+        bool onPage=BackColor==Page;
+        Color restFill=onPage?Card:ControlFill;
+        Color hovFill=onPage?HoverFill:ControlFillHover;
+        Color baseFill=!Enabled?ControlFillDisabled:down?ControlFillPressed:StudioAnimator.LerpColor(restFill,hovFill,hoverT);
+        Box(g,1,1,w-2,h-2,CardRadius,baseFill);
+        if(Active && Enabled) {
+          Box(g,1,1,w-2,h-2,CardRadius,Color.FromArgb(IsLight?14:22,Mint));
+          Box(g,1,1,w-2,h-2,CardRadius,Color.Transparent,CardStroke);
+        } else if(Enabled) {
+          if(onPage) Box(g,1,1,w-2,h-2,CardRadius,Color.Transparent,CardStroke);
+          else ControlEdge(g,1,1,w-2,h-2,CardRadius);
+        } else {
+          Box(g,1,1,w-2,h-2,CardRadius,Color.Transparent,ControlStroke);
+        }
+        if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,CardRadius);
+        bool pIcon=!string.IsNullOrEmpty(Glyph);
+        Color pInk=!Enabled?TextDisabled:Ink;
+        float textStart=14;
+        if(pIcon) {
+          if(Active && Enabled) {
+            float boxY=(h-28)/2f;
+            Box(g,12,boxY,28,28,6,Mint);
+            StudioUi.Icon(g,Glyph,AccentInk,18,boxY+6,16);
+            textStart=48;
+          } else {
+            StudioUi.Icon(g,Glyph,!Enabled?TextDisabled:Muted,14,(h-18)/2f,18);
+            textStart=40;
+          }
+        }
+        float textW=Math.Max(16,w-textStart-(Active?26:10));
+        if(!string.IsNullOrEmpty(Subtitle)) {
+          float topY=(h-36)/2f;
+          Label(g,Text,textStart,topY,textW,19,FontBody,pInk,Active && Enabled,StringAlignment.Near);
+          Label(g,Subtitle,textStart,topY+19,textW,17,FontSmall,!Enabled?TextDisabled:Active?Muted:Soft,false,StringAlignment.Near);
+        } else {
+          Label(g,Text,textStart,0,textW,h,FontBody,pInk,false,StringAlignment.Near);
+        }
+        if(Active && Enabled) StudioUi.Icon(g,"check",Mint,w-24,(h-14)/2f,14);
+        return;
+      }
+
       Color btnFill, btnInk;
       if(Primary) {
-        btnFill=!Enabled?AccentDisabled:down?AccentPressed:hover?AccentHover:Mint;
+        btnFill=!Enabled?AccentDisabled:down?AccentPressed:StudioAnimator.LerpColor(Mint,AccentHover,hoverT);
         btnInk=!Enabled?AccentDisabledInk:(down?Color.FromArgb(IsLight?179:128,AccentInk):AccentInk);
       } else {
-        btnFill=!Enabled?ControlFillDisabled:Active?Selected:down?ControlFillPressed:hover?ControlFillHover:ControlFill;
-        btnInk=!Enabled?TextDisabled:Active?AccentText:(down?Muted:Ink);
+        btnFill=!Enabled?ControlFillDisabled:down?ControlFillPressed:StudioAnimator.LerpColor(ControlFill,ControlFillHover,hoverT);
+        btnInk=!Enabled?TextDisabled:(down?Muted:Ink);
       }
 
       if(Keycaps && !Active && Text.Contains("+")) {
-        Box(g,1,1,w-2,h-2,r,hover?ControlFillHover:Color.Transparent,hover?ControlStroke:(Color?)null);
+        Color kBg=hoverT>0.01f?StudioAnimator.LerpColor(Color.FromArgb(0,ControlFillHover),ControlFillHover,hoverT):Color.Transparent;
+        Color? kEdge=hoverT>0.01f?Color.FromArgb((int)Math.Round(ControlStroke.A*hoverT),ControlStroke):(Color?)null;
+        Box(g,1,1,w-2,h-2,r,kBg,kEdge);
         var parts=Text.Split('+');
         float[] widths=new float[parts.Length];
         float total=0;
         for(int i=0;i<parts.Length;i++) {
-          widths[i]=Math.Max(26,MeasureText(g,parts[i],12,false,"Segoe UI")+14);
+          widths[i]=Math.Max(26,MeasureText(g,parts[i],FontCaption,false,"Segoe UI")+14);
           total+=widths[i]+(i>0?14:0);
         }
         float cx=(w-total)/2f, cy=(h-24)/2f;
         for(int i=0;i<parts.Length;i++) {
           if(i>0) {
-            Label(g,"+",cx,cy,14,24,12,Soft,false,StringAlignment.Center,"Segoe UI");
+            Label(g,"+",cx,cy,14,24,FontCaption,Soft,false,StringAlignment.Center,"Segoe UI");
             cx+=14;
           }
-          Box(g,cx,cy,widths[i],24,4,ControlFill);
-          ControlEdge(g,cx,cy,widths[i],24,4);
-          Label(g,parts[i],cx,cy,widths[i],24,12,Ink,false,StringAlignment.Center,"Segoe UI");
+          Box(g,cx,cy,widths[i],24,ControlRadius,ControlFill);
+          ControlEdge(g,cx,cy,widths[i],24,ControlRadius);
+          Label(g,parts[i],cx,cy,widths[i],24,FontCaption,Ink,false,StringAlignment.Center,"Segoe UI");
           cx+=widths[i];
         }
         if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,r);
         return;
       }
 
-      Box(g,1,1,w-2,h-2,r,btnFill,Active && !Primary?SelectedBorder:(Color?)null);
-      if(Enabled && !(Active && !Primary)) ControlEdge(g,1,1,w-2,h-2,r,Primary);
-      else if(!Enabled && !Primary) Box(g,1,1,w-2,h-2,r,Color.Transparent,ControlStroke);
+      Box(g,1,1,w-2,h-2,r,btnFill);
+      if(Enabled) ControlEdge(g,1,1,w-2,h-2,r,Primary);
+      else Box(g,1,1,w-2,h-2,r,Color.Transparent,ControlStroke);
+      if(Active && !Primary && Enabled) {
+        float indW=Math.Min(16f,Math.Max(10f,w-12f));
+        Box(g,(w-indW)/2f,h-5.5f,indW,3f,1.5f,Mint);
+      }
       if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,r);
 
       bool hasIcon=!string.IsNullOrEmpty(Glyph);
-      float glyphSize=Profile?18:16;
+      float glyphSize=16;
       if(hasIcon && Text=="") {
-        StudioUi.Icon(g,Glyph,btnInk,(w-glyphSize)/2,(h-glyphSize)/2,glyphSize);
-      } else if(hasIcon && !Profile) {
-        float tw=MeasureText(g,Text,13,Primary);
+        StudioUi.Icon(g,Glyph,Active && !Primary && Enabled?Mint:btnInk,(w-glyphSize)/2,(h-glyphSize)/2,glyphSize);
+      } else if(hasIcon) {
+        float tw=MeasureText(g,Text,FontBody,false);
         float groupW=glyphSize+6+tw;
         float gx=Math.Max(10,(w-groupW)/2);
         StudioUi.Icon(g,Glyph,btnInk,gx,(h-glyphSize)/2,glyphSize);
-        Label(g,Text,gx+glyphSize+6,0,w-(gx+glyphSize+6)-6,h,13,btnInk,Primary,StringAlignment.Near);
+        Label(g,Text,gx+glyphSize+6,0,w-(gx+glyphSize+6)-6,h,FontBody,btnInk,false,StringAlignment.Near);
       } else {
-        float left=hasIcon?14:0;
-        if(hasIcon)StudioUi.Icon(g,Glyph,btnInk,left,(h-glyphSize)/2,glyphSize);
-        float start=hasIcon?left+glyphSize+8:2;
-        Label(g,Text,start,0,w-start-(Profile && Active?26:4),h,Profile?14:13,btnInk,(Profile && Active)||Primary,
-          hasIcon?StringAlignment.Near:StringAlignment.Center);
-        if(Profile && Active)StudioUi.Icon(g,"check",btnInk,w-24,(h-14)/2,14);
+        Label(g,Text,4,0,w-8,h,FontBody,btnInk,false,StringAlignment.Center);
       }
     }
     protected override void Dispose(bool disposing){if(disposing)StudioAnimator.CancelAll(this);base.Dispose(disposing);}

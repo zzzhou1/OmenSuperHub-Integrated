@@ -13,7 +13,7 @@ namespace OmenSuperHub {
     readonly float dpi;
     readonly StudioToggle visibleToggle;
     readonly StudioButton bgBtn, styleBtn, moveBtn, layoutBtn, resetPosBtn;
-    readonly StudioButton[] cornerBtns = new StudioButton[4];
+    readonly StudioSegmented cornerSeg;
     readonly string[] cornerKeys = { "left", "right", "bottomLeft", "bottomRight" };
     readonly string[] cornerNames = { "左上角", "右上角", "左下角", "右下角" };
     readonly StudioSlider sizeSlider;
@@ -37,30 +37,30 @@ namespace OmenSuperHub {
       BackColor = Page;
 
       visibleToggle = new StudioToggle(dpi) { Text = "显示悬浮窗", BackColor = Card };
-      visibleToggle.SetBounds(Px(566), Px(108), Px(130), Px(32));
+      visibleToggle.SetBounds(Px(552), Px(110), Px(130), Px(BtnHeight));
       visibleToggle.CheckedChanged += (s, e) => {
         if (syncing || actions == null) return;
         Apply(actions.SetOverlayVisible(visibleToggle.Checked), visibleToggle.Checked ? "已显示桌面悬浮窗" : "已隐藏桌面悬浮窗");
       };
       Controls.Add(visibleToggle);
 
-      bgBtn = Btn(lightBg ? "深色背景" : "浅色背景", null, 704, 108, 92, 32, () => {
+      bgBtn = Btn(lightBg ? "深色背景" : "浅色背景", null, 690, 110, 92, BtnHeight, () => {
         lightBg = !lightBg;
         bgBtn.Text = lightBg ? "深色背景" : "浅色背景";
         RebuildBackdrop();
         Invalidate();
       }, Card);
 
-      styleBtn = Btn("外观图库", "style", 36, 266, 128, 34, () => OpenStyleGallery?.Invoke(), Card);
-      moveBtn = Btn("拖动定位", "move", 174, 266, 128, 34, () => OpenMoveLocator?.Invoke(), Card);
-      layoutBtn = Btn("编辑自定义布局", "layout", 642, 266, 154, 34, () => OpenLayoutEditor?.Invoke(), Card);
+      styleBtn = Btn("外观图库", "style", 36, 266, 124, BtnHeight, () => OpenStyleGallery?.Invoke(), Card);
+      moveBtn = Btn("拖动定位", "move", 170, 266, 124, BtnHeight, () => OpenMoveLocator?.Invoke(), Card);
+      layoutBtn = Btn("编辑自定义布局", "layout", 628, 266, 154, BtnHeight, () => OpenLayoutEditor?.Invoke(), Card);
       layoutBtn.Primary = true;
 
-      // Card 2: Font Size, Monitor, Corners (y=334..648)
+      // Card 2 (16, 334, 786, 254): SettingsRow layout for Font Size, Monitor, Corners (all right-aligned to x=782)
       sizeSlider = new StudioSlider(dpi, 24, 72, " px", () => Mint) {
         BackColor = Card, Step = 4, LabelWidth = 58
       };
-      sizeSlider.SetBounds(Px(168), Px(392), Px(628), Px(36));
+      sizeSlider.SetBounds(Px(232), Px(401), Px(550), Px(36));
       sizeSlider.ValueChanged += (s, e) => {
         if (syncing) return;
         previewSize = sizeSlider.Value;
@@ -80,26 +80,25 @@ namespace OmenSuperHub {
       Controls.Add(sizeSlider);
 
       screenChoice = new StudioChoice(dpi, new[] { "" }) { BackColor = Card };
-      screenChoice.SetBounds(Px(168), Px(454), Px(440), Px(34));
+      screenChoice.SetBounds(Px(232), Px(465), Px(376), Px(BtnHeight));
       screenChoice.SelectedIndexChanged += (s, e) => {
         if (syncing || actions == null) return;
         Apply(actions.SetOverlayScreen(screenChoice.SelectedItem ?? ""), "已更新浮窗显示屏幕");
       };
       Controls.Add(screenChoice);
 
-      resetPosBtn = Btn("重置主屏右上角", null, 622, 454, 174, 34, () => {
+      resetPosBtn = Btn("重置主屏右上角", null, 618, 465, 164, BtnHeight, () => {
         if (actions == null) return;
         Apply(actions.ResetOverlayPosition(), "已重置到主屏右上角");
       }, Card);
 
-      for (int i = 0; i < 4; i++) {
-        string key = cornerKeys[i];
-        string label = cornerNames[i];
-        cornerBtns[i] = Btn(label, null, 168 + i * 116, 514, 106, 34, () => {
-          if (actions == null) return;
-          Apply(actions.SetOverlayCorner(key), "已定位至" + label);
-        }, Card);
-      }
+      cornerSeg = new StudioSegmented(dpi, cornerNames) { BackColor = Card };
+      cornerSeg.SetBounds(Px(354), Px(527), Px(428), Px(BtnHeight));
+      cornerSeg.SelectionChanged += idx => {
+        if (syncing || actions == null || idx < 0 || idx >= cornerKeys.Length) return;
+        Apply(actions.SetOverlayCorner(cornerKeys[idx]), "已定位至" + cornerNames[idx]);
+      };
+      Controls.Add(cornerSeg);
 
       RebuildBackdrop();
     }
@@ -133,10 +132,9 @@ namespace OmenSuperHub {
             : (devs.Contains(next.OverlayScreen) ? next.OverlayScreen : devs[0]);
           screenChoice.SetOptions(devs, d => screens.FirstOrDefault(s => s.DeviceName == d)?.Label ?? d, selected);
         }
-        for (int i = 0; i < 4; i++) {
-          cornerBtns[i].Active = string.Equals(next.OverlayLoc, cornerKeys[i], StringComparison.Ordinal);
-          cornerBtns[i].Invalidate();
-        }
+        int cIdx = Array.IndexOf(cornerKeys, next.OverlayLoc ?? "");
+        if (cIdx >= 0) cornerSeg.SetIndexSilent(cIdx);
+        else cornerSeg.ClearSelectionSilent("当前为自由拖动坐标");
       } finally {
         syncing = false;
       }
@@ -156,15 +154,15 @@ namespace OmenSuperHub {
       resetPosBtn.BackColor = Card; resetPosBtn.Invalidate();
       sizeSlider.BackColor = Card; sizeSlider.Invalidate();
       screenChoice.BackColor = Card; screenChoice.Invalidate();
-      foreach (var b in cornerBtns) { b.BackColor = Card; b.Invalidate(); }
+      cornerSeg.BackColor = Card; cornerSeg.Invalidate();
       RebuildBackdrop();
       Invalidate();
     }
 
     void RebuildBackdrop() {
       sky?.Dispose();
-      var img = new Bitmap(Px(760), Px(98));
-      using (var g = Graphics.FromImage(img)) { Begin(g, dpi); Aurora(g, 760, 98, lightBg); }
+      var img = new Bitmap(Px(746), Px(98));
+      using (var g = Graphics.FromImage(img)) { Begin(g, dpi); Aurora(g, 746, 98, lightBg); }
       sky = img;
     }
 
@@ -190,27 +188,27 @@ namespace OmenSuperHub {
       PaintMicaCanvas(g, 1032, 674);
       g.TranslateTransform(188, 0);
 
-      Label(g, "悬浮窗", 16, 16, 200, 42, 24, Ink, true);
-      Label(g, "一站配置桌面监控浮窗的开关、字号、显示器、定位与自定义外观。", 17, 58, 660, 24, 13, Muted);
+      Label(g, "悬浮窗", 16, 14, 200, 42, FontTitle, Ink, true);
+      Label(g, "一站配置桌面监控浮窗的开关、字号、显示器、定位与自定义外观。", 17, 58, 660, 24, FontBody, Muted);
 
-      // Card 1: Preview + Launchers
-      FluentCard(g, 16, 96, 801, 222, 8);
-      Label(g, "实时预览", 36, 108, 100, 32, 15, Ink, true);
+      // Card 1: Preview + Launchers (16, 96, 786, 222)
+      FluentCard(g, 16, 96, SubPageCardW, 222, CardRadius);
+      Label(g, "实时预览", 36, 112, 100, 28, FontCardTitle, Ink, true);
       string styleLabel = snap?.Layout?.Enabled == true
         ? "自定义布局"
         : (snap?.OverlayStyleName ?? MonitorOverlay.StyleName(MonitorOverlay.StyleKey));
-      Label(g, styleLabel, 126, 109, 320, 30, 13, Muted);
+      Label(g, styleLabel, 126, 112, 320, 28, FontBody, Muted);
 
       if (sky != null) {
-        using (var ring = Round(36, 152, 760, 98, 8))
+        using (var ring = Round(36, 152, 746, 98, CardRadius))
         using (var tb = new TextureBrush(sky)) {
           tb.TranslateTransform(36, 152);
           tb.ScaleTransform(1f / dpi, 1f / dpi);
           g.FillPath(tb, ring);
         }
         if (frame != null) {
-          int maxW = Px(732), maxH = Px(82);
-          int cx = Px(416), cy = Px(201);
+          int maxW = Px(720), maxH = Px(82);
+          int cx = Px(409), cy = Px(201);
           var st = g.Save();
           g.ResetTransform();
           if (frame.Width <= maxW && frame.Height <= maxH) {
@@ -223,24 +221,21 @@ namespace OmenSuperHub {
           }
           g.Restore(st);
         }
-        Box(g, 36, 152, 760, 98, 8, Color.Transparent, CardStroke);
+        Box(g, 36, 152, 746, 98, CardRadius, Color.Transparent, CardStroke);
       }
 
-      // Card 2: Size, Monitor & Corners
-      FluentCard(g, 16, 334, 801, 314, 8);
-      Label(g, "显示与定位", 36, 348, 200, 30, 15, Ink, true);
+      // Card 2: Size, Monitor & Corners (16, 334, 786, 254)
+      FluentCard(g, 16, 334, SubPageCardW, 254, CardRadius);
+      Label(g, "显示与定位", 36, 350, 200, 28, FontCardTitle, Ink, true);
       if (snap != null && OverlayPlacement.IsCustom(snap.OverlayLoc)) {
         string cBadge = "当前为自由拖动坐标";
         float cw = BadgeWidth(g, cBadge, 220);
-        Badge(g, cBadge, 796 - cw, 352, Blue, AccentText, 220);
+        Badge(g, cBadge, 782 - cw, 353, null, null, 220);
       }
 
-      Label(g, "字体大小", 36, 392, 120, 36, 13.5f, Ink);
-      Label(g, "显示屏幕", 36, 454, 120, 34, 13.5f, Ink);
-      Label(g, "四角定位", 36, 514, 120, 34, 13.5f, Ink);
-
-      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 574, 796, 574);
-      Label(g, "拖动字号滑块时上方预览即时缩放，松手后自动保存；如需任意位置可点击「拖动定位」。", 36, 592, 760, 32, 12.5f, Soft);
+      SettingsRow(g, 36, 390, 746, "字体大小", "拖动即时缩放，松手自动保存", 564, true, 58);
+      SettingsRow(g, 36, 452, 746, "显示屏幕", "选择悬浮窗所在显示器", 564, true, 58);
+      SettingsRow(g, 36, 514, 746, "四角定位", "任意位置请使用上方「拖动定位」", 442, false, 58);
     }
 
     protected override void Dispose(bool disposing) {
@@ -249,11 +244,11 @@ namespace OmenSuperHub {
     }
   }
 
-  internal sealed class CenterSettingsPage : Panel {
+  internal sealed class CenterSettingsPage : Panel, IStudioWheelTarget {
     readonly float dpi;
     readonly Canvas inner;
     readonly StudioSmoothScroller scroller;
-    readonly StudioToggle monCpu, monGpu, monFan, pauseOutput, autoStartToggle;
+    readonly StudioToggle monCpu, monGpu, monFan, pauseOutput, noticeToggle, autoStartToggle;
     readonly StudioButton[] metricChips = new StudioButton[6];
     readonly string[] metricKeys = {
       "ShowCPUTemp", "ShowCPUPower", "ShowCPUFrequency",
@@ -263,14 +258,14 @@ namespace OmenSuperHub {
       "CPU 温度", "CPU 功耗", "CPU 频率",
       "GPU 温度", "GPU 功耗", "GPU 频率"
     };
-    readonly StudioSegmented refreshSeg, tempSeg, iconSeg;
+    readonly StudioSegmented refreshSeg, tempSeg, themeSeg, iconSeg;
     readonly StudioButton refreshInfoBtn, backupBtn, helpBtn;
     readonly StudioExpanderHeader sensorsHeader, gpuAppsHeader;
     readonly StudioButton sensorsToggleBtn, sensorsRefreshBtn;
     readonly StudioButton gpuAppsToggleBtn, gpuAppsRefreshBtn;
     readonly StudioScrollListBox gpuAppsList;
     readonly ContextMenuStrip gpuAppMenu = new ContextMenuStrip { ShowImageMargin = false };
-    readonly ToolTip tip = new ToolTip { InitialDelay = 300, ReshowDelay = 120 };
+    readonly StudioToolTip tip = new StudioToolTip(300, 120);
     readonly bool previewMode;
 
     IControlActions actions;
@@ -284,11 +279,16 @@ namespace OmenSuperHub {
     CancellationTokenSource devInfoCts, sensorCts, gpuAppsCts;
     int devInfoVer, sensorVer, gpuAppsVer;
     bool devInfoLoading, sensorsExpanded, sensorsLoading, gpuAppsExpanded, gpuAppsLoading;
-    int ySensors = 730, yGpuApps = 802, yData = 874, totalHeight = 1002;
+    float sensorAnimH = 56f, appsAnimH = 56f;
+    const int YCard2 = 564;
+    const int YDevInfo = 858;
+    int ySensors = 1050, yGpuApps = 1122, yData = 1194, totalHeight = 1322;
     int lastAppHoverIdx = -1;
     bool syncing;
 
     internal Action OpenBackup;
+    internal Action<string> RequestSetTheme;
+    internal Action<bool> RequestSetNotice;
     internal Action<string, bool, bool, int> NotifyToast;
     internal bool IsMenuOpen => gpuAppMenu.Visible;
 
@@ -306,36 +306,40 @@ namespace OmenSuperHub {
       previewMode = preview;
       DoubleBuffered = true;
       BackColor = Page;
-      AutoScroll = true;
-      HandleCreated += (s, e) => ApplyScrollTheme(this);
+      AutoScroll = false;
 
       inner = new Canvas { BackColor = Page };
-      inner.Size = new Size(Px(816), Px(1002));
+      inner.Size = new Size(Px(844), Px(1322));
       inner.Paint += PaintInner;
       Controls.Add(inner);
       scroller = new StudioSmoothScroller(this, inner, dpi);
 
-      // Card 1: Hardware Monitoring (y=96, h=266)
-      monCpu = Toggle("CPU 监控", 36, 146, 140, () => ToggleSource(true));
-      monGpu = Toggle("GPU 监控", 206, 146, 140, () => ToggleSource(false));
-      monFan = Toggle("风扇转速监控", 376, 146, 168, () => {
+      // Card 1: Hardware Monitoring (y=96, h=452) — unified Win11 SettingsRow layout, all controls right-aligned to x=782
+      monCpu = Toggle("", 738, 159, 44, () => ToggleSource(true));
+      monCpu.AccessibleName = "CPU 监控";
+      monGpu = Toggle("", 738, 211, 44, () => ToggleSource(false));
+      monGpu.AccessibleName = "GPU 监控";
+      monFan = Toggle("", 738, 263, 44, () => {
         if (syncing || actions == null) return;
         Apply(actions.SetMonitorFan(monFan.Checked), monFan.Checked ? "已开启风扇转速监控" : "已关闭风扇转速监控");
       });
+      monFan.AccessibleName = "风扇转速监控";
 
       for (int i = 0; i < 6; i++) {
         int idx = i;
         string key = metricKeys[i];
-        var chip = Btn(metricLabels[i], null, 36 + i * 124, 206, 116, 30, () => {
+        int cw = i == 5 ? 121 : 119;
+        var chip = Btn(metricLabels[i], null, 36 + i * 125, 340, cw, BtnHeight, () => {
           if (syncing || actions == null) return;
           bool nextVal = !metricChips[idx].Active;
           Apply(actions.SetMonitorMetric(key, nextVal), metricLabels[idx] + (nextVal ? " 已显示" : " 已隐藏"));
         }, Card);
+        chip.CheckChip = true;
         metricChips[i] = chip;
       }
 
       refreshSeg = new StudioSegmented(dpi, new[] { "标准 1s", "高刷 0.25s" }) { BackColor = Card };
-      refreshSeg.SetBounds(Px(120), Px(256), Px(216), Px(32));
+      refreshSeg.SetBounds(Px(562), Px(392), Px(220), Px(BtnHeight));
       refreshSeg.SelectionChanged += i => {
         if (syncing || actions == null) return;
         Apply(actions.SetRefreshHigh(i == 1), i == 1 ? "已切换至 0.25s 高频刷新" : "已切换至 1s 标准刷新");
@@ -343,27 +347,44 @@ namespace OmenSuperHub {
       inner.Controls.Add(refreshSeg);
 
       tempSeg = new StudioSegmented(dpi, new[] { "平滑温度", "原始温度" }) { BackColor = Card };
-      tempSeg.SetBounds(Px(462), Px(256), Px(216), Px(32));
+      tempSeg.SetBounds(Px(562), Px(444), Px(220), Px(BtnHeight));
       tempSeg.SelectionChanged += i => {
         if (syncing || actions == null) return;
         Apply(actions.SetTempRaw(i == 1), i == 1 ? "已切换为原始瞬时温度" : "已切换为平滑温度");
       };
       inner.Controls.Add(tempSeg);
 
-      pauseOutput = Toggle("暂停历史和壁纸更新（仅本次运行有效）", 36, 310, 420, () => {
+      pauseOutput = Toggle("", 738, 497, 44, () => {
         if (syncing || actions == null) return;
         Apply(actions.SetPublishingPaused(pauseOutput.Checked),
           pauseOutput.Checked ? "已暂停本次历史记录与壁纸数据写入" : "已恢复历史与壁纸数据更新");
       });
+      pauseOutput.AccessibleName = "暂停历史与壁纸写入";
 
-      // Card 2: App Preferences (y=378, h=144)
-      autoStartToggle = Toggle("开机自动启动 OSH", 36, 428, 220, () => {
+      // Card 2: App Preferences (y=YCard2=564, h=278): Appearance, Preset Notice, AutoStart, Tray Icon
+      themeSeg = new StudioSegmented(dpi, new[] { "跟随系统", "浅色", "深色" }) { BackColor = Card };
+      themeSeg.SetBounds(Px(512), Px(YCard2 + 63), Px(270), Px(BtnHeight));
+      themeSeg.SelectionChanged += i => {
+        if (syncing) return;
+        string mode = i == 1 ? "light" : i == 2 ? "dark" : "system";
+        RequestSetTheme?.Invoke(mode);
+      };
+      inner.Controls.Add(themeSeg);
+
+      noticeToggle = Toggle("", 738, YCard2 + 118, 44, () => {
+        if (syncing) return;
+        RequestSetNotice?.Invoke(noticeToggle.Checked);
+      });
+      noticeToggle.AccessibleName = "预设切换提示";
+
+      autoStartToggle = Toggle("", 738, YCard2 + 172, 44, () => {
         if (syncing || actions == null) return;
         Apply(actions.SetAutoStart(autoStartToggle.Checked), autoStartToggle.Checked ? "已开启开机自启" : "已关闭开机自启");
       });
+      autoStartToggle.AccessibleName = "开机自动启动 OSH";
 
       iconSeg = new StudioSegmented(dpi, new[] { "原版图标", "自定义", "动态温度" }) { BackColor = Card };
-      iconSeg.SetBounds(Px(168), Px(474), Px(316), Px(34));
+      iconSeg.SetBounds(Px(482), Px(YCard2 + 225), Px(300), Px(BtnHeight));
       iconSeg.SelectionChanged += i => {
         if (syncing || actions == null) return;
         string mode = i == 1 ? "custom" : i == 2 ? "dynamic" : "original";
@@ -371,8 +392,8 @@ namespace OmenSuperHub {
       };
       inner.Controls.Add(iconSeg);
 
-      // Card 3: Device Info (y=538, h=176)
-      refreshInfoBtn = Btn("刷新信息", null, 690, 550, 92, 30, () => RefreshDeviceInfoAsync(true), Card);
+      // Card 3: Device Info (y=YDevInfo, h=176)
+      refreshInfoBtn = Btn("刷新信息", null, 690, YDevInfo + 14, 92, CompactBtnH, () => RefreshDeviceInfoAsync(true), Card);
 
       // Card 4: Collapsible Detailed Sensors (whole-row expander header + action buttons)
       sensorsHeader = new StudioExpanderHeader(dpi) {
@@ -384,8 +405,8 @@ namespace OmenSuperHub {
       sensorsHeader.Toggled += ToggleSensors;
       inner.Controls.Add(sensorsHeader);
 
-      sensorsToggleBtn = Btn("展开读取", null, 690, 742, 92, 30, ToggleSensors, Card);
-      sensorsRefreshBtn = Btn("刷新", null, 612, 742, 70, 30, RefreshSensorsAsync, Card);
+      sensorsToggleBtn = Btn("展开读取", null, 690, ySensors + 14, 92, CompactBtnH, ToggleSensors, Card);
+      sensorsRefreshBtn = Btn("刷新", null, 612, ySensors + 14, 70, CompactBtnH, RefreshSensorsAsync, Card);
       sensorsRefreshBtn.Visible = false;
       sensorsToggleBtn.BringToFront();
       sensorsRefreshBtn.BringToFront();
@@ -400,8 +421,8 @@ namespace OmenSuperHub {
       gpuAppsHeader.Toggled += ToggleGpuApps;
       inner.Controls.Add(gpuAppsHeader);
 
-      gpuAppsToggleBtn = Btn("展开查询", null, 690, 814, 92, 30, ToggleGpuApps, Card);
-      gpuAppsRefreshBtn = Btn("刷新", null, 612, 814, 70, 30, RefreshGpuAppsAsync, Card);
+      gpuAppsToggleBtn = Btn("展开查询", null, 690, yGpuApps + 14, 92, CompactBtnH, ToggleGpuApps, Card);
+      gpuAppsRefreshBtn = Btn("刷新", null, 612, yGpuApps + 14, 70, CompactBtnH, RefreshGpuAppsAsync, Card);
       gpuAppsRefreshBtn.Visible = false;
       gpuAppsToggleBtn.BringToFront();
       gpuAppsRefreshBtn.BringToFront();
@@ -422,6 +443,8 @@ namespace OmenSuperHub {
       inner.Controls.Add(gpuAppsList);
 
       gpuAppMenu.Renderer = new StudioMenuRenderer();
+      gpuAppMenu.Font = MenuFont;
+      gpuAppMenu.Padding = new Padding(0, 4, 0, 4);
       gpuAppMenu.HandleCreated += (s, e) => ApplySmallCorners(gpuAppMenu.Handle);
       gpuAppMenu.Items.Add("复制进程名称", null, (s, e) => CopyAppText(menuTargetApp?.Name, "已复制进程名称"));
       gpuAppMenu.Items.Add("复制 PID", null, (s, e) => CopyAppText(menuTargetApp != null ? menuTargetApp.Pid.ToString() : null, "已复制 PID"));
@@ -430,10 +453,17 @@ namespace OmenSuperHub {
       gpuAppMenu.Items.Add("打开文件所在位置", null, (s, e) => RevealAppInExplorer(menuTargetApp));
 
       // Card 6: Data & Support (dynamic Y)
-      backupBtn = Btn("备份与恢复设置…", "backup", 36, 918, 162, 34, () => OpenBackup?.Invoke(), Card);
-      helpBtn = Btn("帮助与使用说明", "info", 210, 918, 152, 34, () => actions?.OpenHelp(), Card);
+      backupBtn = Btn("备份与恢复设置…", "backup", 36, yData + 48, 162, BtnHeight, () => OpenBackup?.Invoke(), Card);
+      helpBtn = Btn("帮助与使用说明", "info", 210, yData + 48, 152, BtnHeight, () => actions?.OpenHelp(), Card);
 
+      SyncThemeMode();
       RelayoutCards();
+    }
+
+    internal void SyncThemeMode() {
+      int idx = ThemeMode == "light" ? 1 : ThemeMode == "dark" ? 2 : 0;
+      syncing = true;
+      try { themeSeg.SetIndexSilent(idx); } finally { syncing = false; }
     }
 
     int Px(int v) => (int)Math.Round(v * dpi);
@@ -457,21 +487,21 @@ namespace OmenSuperHub {
       sensorsHeader.Expanded = sensorsExpanded;
       sensorsHeader.MetaText = !string.IsNullOrEmpty(sensorSnap?.UpdatedAt) ? $"更新于 {sensorSnap.UpdatedAt}" : "";
       sensorsHeader.BadgeText = sensorsLoading ? "读取中…" : "";
-      sensorsHeader.BadgeTint = Blue;
-      sensorsHeader.BadgeInk = AccentText;
+      sensorsHeader.BadgeTint = null;
+      sensorsHeader.BadgeInk = null;
       sensorsHeader.Invalidate();
 
       gpuAppsHeader.Expanded = gpuAppsExpanded;
       gpuAppsHeader.MetaText = !string.IsNullOrEmpty(gpuAppsSnap?.UpdatedAt) ? $"更新于 {gpuAppsSnap.UpdatedAt}" : "";
       if (gpuAppsLoading) {
         gpuAppsHeader.BadgeText = "查询中…";
-        gpuAppsHeader.BadgeTint = Blue;
-        gpuAppsHeader.BadgeInk = AccentText;
+        gpuAppsHeader.BadgeTint = null;
+        gpuAppsHeader.BadgeInk = null;
       } else if (gpuAppsSnap?.Ok == true) {
         int cnt = gpuAppsSnap.Apps?.Length ?? 0;
         gpuAppsHeader.BadgeText = cnt > 0 ? $"检测到 {cnt} 个进程" : "当前无独显占用进程";
-        gpuAppsHeader.BadgeTint = cnt > 0 ? Blue : Success;
-        gpuAppsHeader.BadgeInk = cnt > 0 ? AccentText : Success;
+        gpuAppsHeader.BadgeTint = null;
+        gpuAppsHeader.BadgeInk = null;
       } else if (gpuAppsSnap != null && !gpuAppsSnap.Ok) {
         gpuAppsHeader.BadgeText = "查询失败";
         gpuAppsHeader.BadgeTint = Danger;
@@ -483,51 +513,80 @@ namespace OmenSuperHub {
     }
 
     void RelayoutCards() {
-      ySensors = 730;
-      int sensorH = sensorsExpanded ? 186 : 56;
+      ySensors = YDevInfo + 176 + 16;
+      int sensorH = (int)Math.Round(sensorAnimH);
       sensorsHeader.SetBounds(Px(18), Px(ySensors + 3), Px(782), Px(50));
       sensorsToggleBtn.Text = sensorsExpanded ? "收起" : "展开读取";
-      sensorsToggleBtn.SetBounds(Px(690), Px(ySensors + 13), Px(92), Px(30));
+      sensorsToggleBtn.SetBounds(Px(690), Px(ySensors + 14), Px(92), Px(CompactBtnH));
       sensorsRefreshBtn.Visible = sensorsExpanded;
-      sensorsRefreshBtn.SetBounds(Px(612), Px(ySensors + 13), Px(70), Px(30));
+      sensorsRefreshBtn.SetBounds(Px(612), Px(ySensors + 14), Px(70), Px(CompactBtnH));
       sensorsToggleBtn.BringToFront();
       sensorsRefreshBtn.BringToFront();
 
       yGpuApps = ySensors + sensorH + 16;
-      int appsH = gpuAppsExpanded ? 304 : 56;
+      int appsH = (int)Math.Round(appsAnimH);
       gpuAppsHeader.SetBounds(Px(18), Px(yGpuApps + 3), Px(782), Px(50));
       gpuAppsToggleBtn.Text = gpuAppsExpanded ? "收起" : "展开查询";
-      gpuAppsToggleBtn.SetBounds(Px(690), Px(yGpuApps + 13), Px(92), Px(30));
+      gpuAppsToggleBtn.SetBounds(Px(690), Px(yGpuApps + 14), Px(92), Px(CompactBtnH));
       gpuAppsRefreshBtn.Visible = gpuAppsExpanded;
-      gpuAppsRefreshBtn.SetBounds(Px(612), Px(yGpuApps + 13), Px(70), Px(30));
+      gpuAppsRefreshBtn.SetBounds(Px(612), Px(yGpuApps + 14), Px(70), Px(CompactBtnH));
       gpuAppsToggleBtn.BringToFront();
       gpuAppsRefreshBtn.BringToFront();
-      gpuAppsList.Visible = gpuAppsExpanded && gpuAppsSnap?.Ok == true && gpuAppsSnap.Apps != null && gpuAppsSnap.Apps.Length > 0;
-      gpuAppsList.SetBounds(Px(38), Px(yGpuApps + 62), Px(742), Px(200));
+      gpuAppsList.Visible = gpuAppsExpanded && appsH >= 240 && gpuAppsSnap?.Ok == true && gpuAppsSnap.Apps != null && gpuAppsSnap.Apps.Length > 0;
+      gpuAppsList.SetBounds(Px(38), Px(yGpuApps + 62), Px(742), Px(Math.Max(20, Math.Min(200, appsH - 104))));
 
       yData = yGpuApps + appsH + 16;
-      backupBtn.SetBounds(Px(36), Px(yData + 44), Px(162), Px(34));
-      helpBtn.SetBounds(Px(210), Px(yData + 44), Px(152), Px(34));
+      backupBtn.SetBounds(Px(36), Px(yData + 48), Px(162), Px(BtnHeight));
+      helpBtn.SetBounds(Px(210), Px(yData + 48), Px(152), Px(BtnHeight));
 
       totalHeight = yData + 104 + 24;
-      inner.Size = new Size(Px(816), Px(totalHeight));
+      inner.Size = new Size(Px(844), Px(totalHeight));
       scroller.ClampToBounds();
       SyncExpanderHeaders();
       inner.Invalidate();
+    }
+
+    void AnimateExpanders() {
+      float dstS = sensorsExpanded ? 186f : 56f;
+      float dstA = gpuAppsExpanded ? 304f : 56f;
+      if (!Visible || !IsHandleCreated || !StudioAnimator.AnimationsEnabled) {
+        StudioAnimator.Cancel(this, "expander-h");
+        sensorAnimH = dstS;
+        appsAnimH = dstA;
+        RelayoutCards();
+        return;
+      }
+      StudioAnimator.Start(this, "expander-h", dt => {
+        if (IsDisposed || Disposing || !Visible) {
+          sensorAnimH = dstS;
+          appsAnimH = dstA;
+          RelayoutCards();
+          return false;
+        }
+        sensorAnimH = StudioAnimator.Damp(sensorAnimH, dstS, 20f, dt);
+        appsAnimH = StudioAnimator.Damp(appsAnimH, dstA, 20f, dt);
+        bool done = Math.Abs(sensorAnimH - dstS) < 0.7f && Math.Abs(appsAnimH - dstA) < 0.7f;
+        if (done) {
+          sensorAnimH = dstS;
+          appsAnimH = dstA;
+        }
+        RelayoutCards();
+        return !done;
+      });
     }
 
     void ToggleSensors() {
       sensorsExpanded = !sensorsExpanded;
       if (sensorsExpanded && sensorSnap == null && !sensorsLoading) RefreshSensorsAsync();
       else if (!sensorsExpanded) CancelSensorsQuery();
-      RelayoutCards();
+      AnimateExpanders();
     }
 
     void ToggleGpuApps() {
       gpuAppsExpanded = !gpuAppsExpanded;
       if (gpuAppsExpanded && gpuAppsSnap == null && !gpuAppsLoading) RefreshGpuAppsAsync();
       else if (!gpuAppsExpanded) CancelGpuAppsQuery();
-      RelayoutCards();
+      AnimateExpanders();
     }
 
     static void CancelCts(ref CancellationTokenSource cts, ref bool loading) {
@@ -573,6 +632,7 @@ namespace OmenSuperHub {
     }
 
     internal void EnsureDeviceInfo() {
+      scroller?.FlashThumb();
       if (devInfo == null && !devInfoLoading) RefreshDeviceInfoAsync(false);
     }
 
@@ -695,12 +755,14 @@ namespace OmenSuperHub {
 
       bool hasValidPath = TryNormalizeLocalFilePath(menuTargetApp.FullPath, out _);
       gpuAppMenu.BackColor = Card;
+      gpuAppMenu.Font = MenuFont;
       gpuAppMenu.Items[0].Enabled = !string.IsNullOrWhiteSpace(menuTargetApp.Name);
       gpuAppMenu.Items[1].Enabled = menuTargetApp.Pid > 0;
       gpuAppMenu.Items[2].Enabled = !string.IsNullOrWhiteSpace(menuTargetApp.FullPath) && !string.Equals(menuTargetApp.FullPath, "N/A", StringComparison.OrdinalIgnoreCase);
       gpuAppMenu.Items[4].Enabled = !previewMode && hasValidPath;
       foreach (ToolStripItem mi in gpuAppMenu.Items) {
         if (mi is ToolStripMenuItem) {
+          mi.Font = MenuFont;
           mi.ForeColor = mi.Enabled ? Ink : TextDisabled;
           mi.Padding = new Padding(12, 6, 14, 6);
         }
@@ -785,6 +847,9 @@ namespace OmenSuperHub {
         refreshSeg.SetIndexSilent(next.RefreshHigh ? 1 : 0);
         tempSeg.SetIndexSilent(next.TempRaw ? 1 : 0);
         pauseOutput.SetCheckedSilent(next.PublishingPaused);
+        int themeIdx = ThemeMode == "light" ? 1 : ThemeMode == "dark" ? 2 : 0;
+        themeSeg.SetIndexSilent(themeIdx);
+        noticeToggle.SetCheckedSilent(next.Notices);
         autoStartToggle.SetCheckedSilent(next.AutoStart);
         int iconIdx = next.CustomIcon == "custom" ? 1 : next.CustomIcon == "dynamic" ? 2 : 0;
         iconSeg.SetIndexSilent(iconIdx);
@@ -796,8 +861,9 @@ namespace OmenSuperHub {
 
     internal void RefreshTheme() {
       BackColor = Page;
-      ApplyScrollTheme(this);
       inner.BackColor = Page;
+      scroller?.RefreshTheme();
+      SyncThemeMode();
       foreach (Control c in inner.Controls) {
         c.BackColor = Card;
         if (c == gpuAppsList) { c.ForeColor = Ink; gpuAppsList.RefreshScrollTheme(); }
@@ -806,6 +872,9 @@ namespace OmenSuperHub {
       SyncExpanderHeaders();
       inner.Invalidate();
     }
+
+    public bool ForwardMouseWheel(int delta) => scroller != null && scroller.HandleMouseWheel(delta);
+    internal void ScrollToPx(int y) => scroller?.SetScrollImmediate(y);
 
     const int WmMouseWheel = 0x020A;
 
@@ -817,15 +886,9 @@ namespace OmenSuperHub {
       base.WndProc(ref m);
     }
 
-    protected override void OnScroll(ScrollEventArgs se) {
-      base.OnScroll(se);
-      scroller?.SyncExternal();
-    }
-
     protected override void OnMouseWheel(MouseEventArgs e) {
       if (scroller != null && scroller.HandleMouseWheel(e.Delta)) return;
       base.OnMouseWheel(e);
-      scroller?.InvalidateVisibleViewport();
     }
 
     void ToggleSource(bool isCpu) {
@@ -845,49 +908,58 @@ namespace OmenSuperHub {
     void PaintInner(object sender, PaintEventArgs e) {
       var g = e.Graphics;
       Begin(g, dpi);
-      PaintSubPageMica(g, -AutoScrollPosition.Y / dpi, totalHeight);
+      PaintSubPageMica(g, scroller.ScrollY / dpi, totalHeight);
 
-      Label(g, "系统与设置", 16, 16, 240, 42, 24, Ink, true);
-      Label(g, "管理硬件传感器采集、托盘偏好、设备详情以及按需诊断。", 17, 58, 560, 24, 13, Muted);
+      Label(g, "系统与设置", 16, 14, 240, 42, FontTitle, Ink, true);
+      Label(g, "管理硬件传感器采集、外观与托盘偏好、设备详情以及按需诊断。", 17, 58, 560, 24, FontBody, Muted);
 
-      // Card 1: Hardware Monitoring
-      FluentCard(g, 16, 96, 786, 266, 8);
-      Label(g, "硬件监控与采集", 36, 108, 220, 30, 15, Ink, true);
-      Label(g, "托盘悬停显示项（自定义预设独立保存）", 36, 182, 340, 20, 12, Soft);
-      Label(g, "刷新频率", 36, 256, 78, 32, 13, Muted);
-      Label(g, "温度模式", 380, 256, 78, 32, 13, Muted);
-      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 300, 782, 300);
+      // Card 1: Hardware Monitoring (16, 96, 786, 452) — unified SettingsRow layout
+      FluentCard(g, 16, 96, SubPageCardW, 452, CardRadius);
+      Label(g, "硬件监控与采集", 36, 112, 220, 28, FontCardTitle, Ink, true);
+      SettingsRow(g, 36, 148, 746, "CPU 监控", "采集处理器温度、功耗与频率", 60, true, 52);
+      SettingsRow(g, 36, 200, 746, "GPU 监控", "采集独立显卡温度、功耗与频率", 60, true, 52);
+      SettingsRow(g, 36, 252, 746, "风扇转速监控", "读取实时转速用于托盘与悬浮窗", 60, true, 52);
+      Label(g, "托盘悬停显示项", 36, 313, 240, 22, FontBody, Ink);
+      Label(g, "自定义预设独立保存", 520, 313, 262, 22, FontCaption, Soft, false, StringAlignment.Far);
+      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 382, 782, 382);
+      SettingsRow(g, 36, 382, 746, "传感器刷新频率", "高刷响应更快，标准模式更省电", 232, true, 52);
+      SettingsRow(g, 36, 434, 746, "温度读数模式", "平滑温度可减少风扇频繁起降", 232, true, 52);
+      SettingsRow(g, 36, 486, 746, "暂停历史与壁纸写入", "仅本次运行有效，重启自动恢复", 60, false, 52);
 
-      // Card 2: App Preferences
-      FluentCard(g, 16, 378, 786, 144, 8);
-      Label(g, "应用偏好", 36, 390, 200, 30, 15, Ink, true);
-      Label(g, "系统托盘图标", 36, 474, 120, 34, 13, Muted);
-      Label(g, "动态温度图标将直接以数字显示实时温度", 500, 474, 282, 34, 12, Soft);
+      // Card 2: App Preferences (16, YCard2=564, 786, 278) — unified SettingsRow layout
+      FluentCard(g, 16, YCard2, SubPageCardW, 278, CardRadius);
+      Label(g, "应用偏好", 36, YCard2 + 16, 200, 28, FontCardTitle, Ink, true);
+      SettingsRow(g, 36, YCard2 + 52, 746, "外观主题", "深色、浅色或自动跟随 Windows 11 主题", 282, true, 54);
+      SettingsRow(g, 36, YCard2 + 106, 746, "预设切换提示", "切换预设时在屏幕边缘显示轻量提示", 60, true, 54);
+      SettingsRow(g, 36, YCard2 + 160, 746, "开机自动启动 OSH", "登录 Windows 时静默启动并驻留托盘", 60, true, 54);
+      SettingsRow(g, 36, YCard2 + 214, 746, "系统托盘图标", "动态温度图标将直接显示实时温度数字", 312, false, 54);
 
-      // Card 3: Device Info
-      FluentCard(g, 16, 538, 786, 176, 8);
-      Label(g, "设备信息", 36, 550, 180, 30, 15, Ink, true);
+      // Card 3: Device Info (16, YDevInfo, 786, 176)
+      FluentCard(g, 16, YDevInfo, SubPageCardW, 176, CardRadius);
+      Label(g, "设备信息", 36, YDevInfo + 16, 180, 28, FontCardTitle, Ink, true);
       if (devInfoLoading && devInfo == null) {
-        Label(g, "正在后台读取本机硬件与 BIOS 信息…", 36, 616, 500, 28, 13, Muted);
+        Label(g, "正在后台读取本机硬件与 BIOS 信息…", 36, YDevInfo + 78, 500, 28, FontBody, Muted);
       } else {
         var d = devInfo ?? new DeviceInfoSnapshot();
-        DrawKv(g, "设备型号", d.Model, 36, 594, 352);
-        DrawKv(g, "BIOS 版本", d.BiosVersion, 412, 594, 366);
-        DrawKv(g, "处理器", d.CpuModel, 36, 628, 352);
-        DrawKv(g, "独立显卡", d.GpuModel, 412, 628, 366);
-        DrawKv(g, "电源 / TjMax", $"{d.AdapterPower}  ·  CPU {d.CpuTjMax} / GPU {d.GpuTjMax}", 36, 662, 352);
-        DrawKv(g, "PawnIO 驱动", d.PawnIoState, 412, 662, 366);
+        DrawKv(g, "设备型号", d.Model, 36, YDevInfo + 56, 352);
+        DrawKv(g, "BIOS 版本", d.BiosVersion, 412, YDevInfo + 56, 366);
+        DrawKv(g, "处理器", d.CpuModel, 36, YDevInfo + 90, 352);
+        DrawKv(g, "独立显卡", d.GpuModel, 412, YDevInfo + 90, 366);
+        DrawKv(g, "电源 / TjMax", $"{d.AdapterPower}  ·  CPU {d.CpuTjMax} / GPU {d.GpuTjMax}", 36, YDevInfo + 124, 352);
+        DrawKv(g, "PawnIO 驱动", d.PawnIoState, 412, YDevInfo + 124, 366);
       }
 
       // Card 4: Collapsible Detailed Sensors (ySensors) — header rendered by interactive StudioExpanderHeader
-      int sensorH = sensorsExpanded ? 186 : 56;
-      FluentCard(g, 16, ySensors, 786, sensorH, 8);
-      if (sensorsExpanded) {
+      int sensorH = (int)Math.Round(sensorAnimH);
+      FluentCard(g, 16, ySensors, SubPageCardW, sensorH, CardRadius);
+      if (sensorH > 62) {
+        var st = g.Save();
+        g.SetClip(new RectangleF(16, ySensors + 54, SubPageCardW, Math.Max(0, sensorH - 56)));
         using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, ySensors + 54, 782, ySensors + 54);
         if (sensorsLoading && sensorSnap == null) {
-          Label(g, "正在读取主板传感器与 NVIDIA 功耗墙…", 36, ySensors + 94, 520, 28, 13, Muted);
+          Label(g, "正在读取主板传感器与 NVIDIA 功耗墙…", 36, ySensors + 94, 520, 28, FontBody, Muted);
         } else if (sensorSnap != null && !sensorSnap.Ok) {
-          Label(g, sensorSnap.Error ?? "读取失败", 36, ySensors + 94, 700, 28, 13, Danger);
+          Label(g, sensorSnap.Error ?? "读取失败", 36, ySensors + 94, 700, 28, FontBody, Danger);
         } else {
           var ss = sensorSnap ?? new SensorSnapshot();
           DrawSensorTile(g, "IR 主板", ss.IrTemp, 36, ySensors + 64, 178);
@@ -895,53 +967,58 @@ namespace OmenSuperHub {
           DrawSensorTile(g, "PCH 芯片", ss.PchTemp, 416, ySensors + 64, 178);
           DrawSensorTile(g, "VR 供电", ss.VrTemp, 606, ySensors + 64, 176);
 
-          Label(g, "GPU 实时功耗墙", 36, ySensors + 144, 126, 26, 13, Soft);
-          Label(g, ss.GpuPowerLimit ?? "—", 168, ySensors + 144, 240, 26, 13.5f, Ink, true, StringAlignment.Near, "Segoe UI");
-          Label(g, "仅展开或点「刷新」时读取一次，不影响日常后台占用", 420, ySensors + 145, 362, 24, 11.5f, Soft, false, StringAlignment.Far);
+          Label(g, "GPU 实时功耗墙", 36, ySensors + 144, 126, 26, FontCaption, Soft);
+          Label(g, ss.GpuPowerLimit ?? "—", 168, ySensors + 144, 240, 26, FontBody, Ink, true, StringAlignment.Near, "Segoe UI");
+          Label(g, "仅展开或点「刷新」时读取一次，不影响日常后台占用", 420, ySensors + 145, 362, 24, FontCaption, Soft, false, StringAlignment.Far);
         }
+        g.Restore(st);
       }
 
       // Card 5: Collapsible Read-Only GPU Apps List (yGpuApps) — header rendered by interactive StudioExpanderHeader
-      int appsH = gpuAppsExpanded ? 304 : 56;
-      FluentCard(g, 16, yGpuApps, 786, appsH, 8);
-      if (gpuAppsExpanded) {
+      int appsH = (int)Math.Round(appsAnimH);
+      FluentCard(g, 16, yGpuApps, SubPageCardW, appsH, CardRadius);
+      if (appsH > 62) {
+        var st = g.Save();
+        g.SetClip(new RectangleF(16, yGpuApps + 54, SubPageCardW, Math.Max(0, appsH - 56)));
         using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, yGpuApps + 54, 782, yGpuApps + 54);
 
         if (gpuAppsLoading && gpuAppsSnap == null) {
-          Label(g, "正在查询当前占用独立显卡的进程…", 36, yGpuApps + 144, 520, 28, 13, Muted);
+          Label(g, "正在查询当前占用独立显卡的进程…", 36, yGpuApps + 144, 520, 28, FontBody, Muted);
         } else if (gpuAppsSnap != null && !gpuAppsSnap.Ok) {
-          Label(g, gpuAppsSnap.Error ?? "独显进程查询失败", 36, yGpuApps + 144, 730, 28, 13, Danger);
+          Label(g, gpuAppsSnap.Error ?? "独显进程查询失败", 36, yGpuApps + 144, 730, 28, FontBody, Danger);
         } else if (gpuAppsSnap?.Apps == null || gpuAppsSnap.Apps.Length == 0) {
-          Label(g, "当前未通过 NVIDIA 驱动查询到占用独显的活动进程（部分独立图形句柄可能未暴露）。", 36, yGpuApps + 144, 730, 28, 13, Muted);
+          Label(g, "当前未通过 NVIDIA 驱动查询到占用独显的活动进程（部分独立图形句柄可能未暴露）。", 36, yGpuApps + 144, 730, 28, FontBody, Muted);
         } else {
-          Box(g, 36, yGpuApps + 60, 746, 204, 6, Color.Transparent, CardStroke);
+          Box(g, 36, yGpuApps + 60, 746, Math.Max(24, Math.Min(204, appsH - 100)), ControlRadius, Color.Transparent, CardStroke);
         }
 
         string note = !string.IsNullOrEmpty(gpuAppsSnap?.SourceNote)
           ? gpuAppsSnap.SourceNote + " · 右键行可复制名称/PID/路径"
           : "悬停查看路径 · 右键可复制名称/PID/路径或定位文件 · 结束进程保留在托盘菜单";
-        Label(g, note, 36, yGpuApps + 272, 746, 22, 11.5f, Soft);
+        Label(g, note, 36, yGpuApps + 272, 746, 22, FontCaption, Soft);
+        g.Restore(st);
       }
 
       // Card 6: Data & Support (yData)
-      FluentCard(g, 16, yData, 786, 104, 8);
-      Label(g, "数据与支持", 36, yData + 10, 180, 26, 14.5f, Ink, true);
-      Label(g, "退出程序、语言切换与底层超频专家项保留在托盘右键菜单。", 384, yData + 44, 398, 34, 12, Soft, false, StringAlignment.Far);
+      FluentCard(g, 16, yData, SubPageCardW, 104, CardRadius);
+      Label(g, "数据与支持", 36, yData + 16, 180, 26, FontCardTitle, Ink, true);
+      Label(g, "退出程序、语言切换与底层超频专家项保留在托盘右键菜单。", 384, yData + 48, 398, 32, FontCaption, Soft, false, StringAlignment.Far);
     }
 
     static void DrawSensorTile(Graphics g, string label, string value, float x, float y, float w) {
-      Box(g, x, y, w, 66, 6, ControlFill, CardStroke);
-      Label(g, label, x + 12, y + 8, w - 24, 20, 12, Soft);
+      Box(g, x, y, w, 66, ControlRadius, ControlFill, CardStroke);
+      Label(g, label, x + 12, y + 8, w - 24, 20, FontCaption, Soft);
       Label(g, string.IsNullOrEmpty(value) ? "—" : value, x + 12, y + 30, w - 24, 28, 16, Ink, true, StringAlignment.Near, "Segoe UI");
     }
 
     static void DrawKv(Graphics g, string key, string val, float x, float y, float totalW) {
-      Label(g, key, x, y, 88, 26, 12.5f, Soft);
-      Label(g, val ?? "—", x + 92, y, totalW - 92, 26, 12.5f, Ink, false, StringAlignment.Near);
+      Label(g, key, x, y, 88, 26, FontCaption, Soft);
+      Label(g, val ?? "—", x + 92, y, totalW - 92, 26, FontBody, Ink, false, StringAlignment.Near);
     }
 
     protected override void Dispose(bool disposing) {
       if (disposing) {
+        StudioAnimator.CancelAll(this);
         scroller?.Dispose();
         OnTabDeactivated();
         gpuAppMenu.Dispose();

@@ -123,6 +123,7 @@ namespace OmenSuperHub {
     internal string CurrentPresetName;
     internal bool IsCustomPreset;
     internal Dictionary<string, string> PresetNames = new Dictionary<string, string>();
+    internal Dictionary<string, string> PresetSubtitles = new Dictionary<string, string>();
 
     // Fan
     internal FanControlMode FanMode;
@@ -228,6 +229,36 @@ namespace OmenSuperHub {
           parts.Add(GfxModeLabel);
       }
       return string.Join("  ·  ", parts);
+    }
+
+    internal List<(string Key, string Val, bool IsWarn)> BuildSummaryPairs(ControlCapabilities caps) {
+      var pairs = new List<(string Key, string Val, bool IsWarn)>(6);
+      if (FanCleaning)
+        pairs.Add(("风扇", "反转除尘中", true));
+      else if (FanMode == FanControlMode.Auto)
+        pairs.Add(("曲线", CurveDisplayName(), false));
+      else
+        pairs.Add(("风扇", FanModeLabel(), FanMode == FanControlMode.Max));
+
+      if (caps != null && caps.HasCpuPower)
+        pairs.Add(("CPU", CpuPowerWatts.HasValue ? $"{CpuPowerWatts.Value} W" : "不限", false));
+
+      if (caps != null && caps.HasTpp && TppWatts.HasValue)
+        pairs.Add(("TPP", $"{TppWatts.Value} W", false));
+
+      if (caps != null && caps.HasNvidiaGpu) {
+        string gpuTag = DState == "low" ? "节能"
+          : (TgpOn && PpabOn ? "满血" : TgpOn ? "TGP" : "基础");
+        pairs.Add(("GPU", gpuTag, false));
+      }
+
+      bool hasPendingGfx = PendingGfxModeCode >= 0 && PendingGfxModeCode != GfxModeCode;
+      if (hasPendingGfx)
+        pairs.Add(("显卡", "待重启", true));
+      else if (MaxFrameRate > 0)
+        pairs.Add(("限帧", $"{MaxFrameRate} FPS", false));
+
+      return pairs;
     }
 
     internal string BuildFullSummaryTooltip(ControlCapabilities caps) {

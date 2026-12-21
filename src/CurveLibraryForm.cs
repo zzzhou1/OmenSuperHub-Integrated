@@ -112,7 +112,7 @@ namespace OmenSuperHub {
       b.Click+=(s,e)=>{
         try{onClick();}
         catch(Exception ex) when(ex is IOException || ex is InvalidDataException || ex is UnauthorizedAccessException) {
-          MessageBox.Show(this,ex.Message,"风扇曲线库",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+          StudioDialog.Show(this,ex.Message,"风扇曲线库",MessageBoxButtons.OK,MessageBoxIcon.Warning);
         }
       };
       Place(b,x,y,width,38,parent);return b;
@@ -260,19 +260,23 @@ namespace OmenSuperHub {
     string Ask(string caption,string value){
       using(var dialog=new Form{Text=caption,Font=Font,Icon=Icon,AutoScaleMode=AutoScaleMode.None,
         BackColor=Page,ForeColor=Ink,FormBorderStyle=FormBorderStyle.FixedDialog,MaximizeBox=false,
-        MinimizeBox=false,StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(Px(410),Px(183))}){
+        MinimizeBox=false,ShowInTaskbar=false,StartPosition=FormStartPosition.CenterParent,ClientSize=new Size(Px(410),Px(170))}){
         CaptionTheme(dialog);
-        var label=new Label{Text=caption,Font=bold,TextAlign=ContentAlignment.MiddleLeft};
-        label.SetBounds(Px(20),Px(11),Px(359),Px(35));
-        var input=new TextBox{MaxLength=32,Text=value,BackColor=Card,ForeColor=Ink,BorderStyle=BorderStyle.None,AccessibleName="曲线名称"};
-        var bodyCard=new StudioCard(scale){Bounds=new Rectangle(Px(18),Px(53),Px(374),Px(46))};
-        input.SetBounds(Px(13),Px(13),Px(348),Px(27));
-        bodyCard.Controls.Add(input);dialog.Controls.Add(bodyCard);dialog.Controls.Add(label);
-        var yes=new StudioButton(scale,"确定",null,null){Primary=true,DialogResult=DialogResult.OK};
-        var no=new StudioButton(scale,"取消",null,null){DialogResult=DialogResult.Cancel};
-        yes.SetBounds(Px(291),Px(123),Px(101),Px(39));no.SetBounds(Px(180),Px(123),Px(101),Px(39));
-        dialog.Controls.AddRange(new Control[]{yes,no});dialog.AcceptButton=yes;dialog.CancelButton=no;
-        dialog.Shown+=(s,e)=>{input.Focus();input.SelectAll();};
+        dialog.Paint+=(s,e)=> {
+          var g=e.Graphics;
+          Begin(g,scale);
+          Label(g,caption,20,18,370,24,FontBody,Ink,true);
+          using(var fb=new SolidBrush(SurfaceAlt)) g.FillRectangle(fb,0,110,410,60);
+          using(var pen=new Pen(Divider,Hair(g))) g.DrawLine(pen,0,110,410,110);
+        };
+        var input=new StudioTextBox(scale,value){MaxLength=32,BackColor=Page};
+        input.InnerBox.AccessibleName="曲线名称";
+        input.SetBounds(Px(20),Px(52),Px(370),Px(36));
+        var yes=new StudioButton(scale,"确定",null,null){Primary=true,BackColor=SurfaceAlt,DialogResult=DialogResult.OK};
+        var no=new StudioButton(scale,"取消",null,null){BackColor=SurfaceAlt,DialogResult=DialogResult.Cancel};
+        yes.SetBounds(Px(296),Px(124),Px(94),Px(BtnHeight));no.SetBounds(Px(194),Px(124),Px(94),Px(BtnHeight));
+        dialog.Controls.AddRange(new Control[]{input,yes,no});dialog.AcceptButton=yes;dialog.CancelButton=no;
+        dialog.Shown+=(s,e)=>input.SelectAllAndFocus();
         return dialog.ShowDialog(this)==DialogResult.OK?input.Text:null;
       }
     }
@@ -291,7 +295,7 @@ namespace OmenSuperHub {
     }
     void DeleteEntry(){
       var e=Selected;
-      if(MessageBox.Show(this,"删除曲线“"+e.Name+"”？","风扇曲线库",MessageBoxButtons.YesNo,MessageBoxIcon.Question,
+      if(StudioDialog.Show(this,"删除曲线“"+e.Name+"”？","风扇曲线库",MessageBoxButtons.YesNo,MessageBoxIcon.Question,
         MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
       library.Delete(e.Id);Reload(library.Binding(Slot));
     }

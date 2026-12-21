@@ -125,6 +125,9 @@ namespace OmenSuperHub {
           }
           break;
         case "theme":PhaseTools.ToggleTheme(owner,phase);break;
+        case "theme:system":PhaseTools.SetThemeMode(owner,phase,"system");break;
+        case "theme:light":PhaseTools.SetThemeMode(owner,phase,"light");break;
+        case "theme:dark":PhaseTools.SetThemeMode(owner,phase,"dark");break;
         case "toggle":
           overlayVisible=!overlayVisible;
           DisplaySampleBelow(MonitorOverlay.NamedSample(CenterFeed.Current(IntegratedEntry.ExistingData)??sample,sample.Preset));
@@ -185,7 +188,7 @@ namespace OmenSuperHub {
           dialog.ShowDialog(owner);
         previewActions.RaiseChanged();
       }catch(Exception e) when(e is IOException || e is InvalidDataException || e is UnauthorizedAccessException){
-        MessageBox.Show(owner,e.Message,"风扇曲线库",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+        StudioDialog.Show(owner,e.Message,"风扇曲线库",MessageBoxButtons.OK,MessageBoxIcon.Warning);
       }
     }
 
@@ -271,6 +274,29 @@ namespace OmenSuperHub {
 
       static string GfxLabel(int code) => code == 1 ? "独显直连" : code == 2 ? "Advanced Optimus" : code == 3 ? "仅集显 (UMA)" : "混合模式";
 
+      Dictionary<string, string> BuildPreviewSubtitles(string activeCurve) {
+        var map = new Dictionary<string, string> {
+          { "PresetCustom1", "45W · 静音" },
+          { "PresetCustom2", "65W · 均衡" },
+          { "PresetCustom3", "85W · 散热" },
+          { "PresetCustom4", "25W · 极静" },
+          { "PresetCustom5", "115W · 满血" }
+        };
+        if (!string.IsNullOrEmpty(host.preset) && map.ContainsKey(host.preset)) {
+          string fanTag = fanMode == FanControlMode.Max ? "狂暴"
+            : fanMode == FanControlMode.Manual ? manualRpm + " RPM"
+            : !string.IsNullOrEmpty(activeCurve) ? activeCurve
+            : fanTable == "silent" ? "静音" : fanTable == "custom" ? "自定义" : "降温";
+          string pName = host.slots.TryGetValue(host.preset, out var nm) ? nm : "";
+          if (!string.IsNullOrEmpty(pName) && fanTag.Length > pName.Length && fanTag.StartsWith(pName, StringComparison.Ordinal)) {
+            string rest = fanTag.Substring(pName.Length).TrimStart('·', ' ', '-', '/', '—');
+            if (!string.IsNullOrEmpty(rest)) fanTag = rest;
+          }
+          map[host.preset] = cpuWatts.HasValue ? $"{cpuWatts.Value}W · {fanTag}" : fanTag;
+        }
+        return map;
+      }
+
       public ControlSnapshot GetSnapshot() {
         var screens = Screen.AllScreens
           .OrderBy(sc => sc.Primary ? 0 : 1)
@@ -311,6 +337,7 @@ namespace OmenSuperHub {
           CurrentPresetName = host.slots.TryGetValue(host.preset ?? "", out var pn) ? pn : host.preset,
           IsCustomPreset = host.slots.ContainsKey(host.preset ?? ""),
           PresetNames = new Dictionary<string, string>(host.slots),
+          PresetSubtitles = BuildPreviewSubtitles(curveName),
           FanMode = fanMode,
           ManualRpm = manualRpm,
           FanTable = fanTable,
@@ -472,15 +499,18 @@ namespace OmenSuperHub {
       }
       public CommandResult StartFanClean(IWin32Window owner) {
         if (fanCleaning) return CommandResult.Fail("预览模拟除尘正在进行中。");
-        if (MessageBox.Show(owner ?? host.owner, "预览模式将模拟 3 秒除尘倒计时，不会改动真实风扇转速。\n\n继续演示吗？",
+        if (StudioDialog.Show(owner ?? host.owner, "预览模式将模拟 3 秒除尘倒计时，不会改动真实风扇转速。\n\n继续演示吗？",
             "风扇反转除尘（预览）", MessageBoxButtons.OKCancel, MessageBoxIcon.Information) != DialogResult.OK)
           return CommandResult.Success("已取消模拟除尘");
         fanCleaning = true;
         RaiseChanged();
         try {
+          float d = StudioUi.Dpi();
+          int Px(int v) => (int)Math.Round(v * d);
           using (var f = new Form {
             Text = "风扇反转除尘（预览模拟）",
-            ClientSize = new Size(320, 120),
+            AutoScaleMode = AutoScaleMode.None,
+            ClientSize = new Size(Px(336), Px(132)),
             FormBorderStyle = FormBorderStyle.FixedDialog,
             ControlBox = false,
             StartPosition = FormStartPosition.CenterParent,
@@ -488,12 +518,21 @@ namespace OmenSuperHub {
             ForeColor = StudioUi.Ink
           })
           using (var t = new System.Windows.Forms.Timer { Interval = 1000 }) {
+            StudioUi.CaptionTheme(f);
             int rem = 3;
-            var lbl = new Label { Text = $"模拟除尘中，剩余 {rem} 秒…", Dock = DockStyle.Top, Height = 56, TextAlign = ContentAlignment.MiddleCenter, ForeColor = StudioUi.Ink, BackColor = StudioUi.Page };
-            var stop = new Button { Text = "停止", Dock = DockStyle.Bottom, Height = 34 };
-            stop.Click += (s, e) => { t.Stop(); f.Close(); };
+            var lbl = new Label {
+              Text = $"模拟除尘中，剩余 {rem} 秒…",
+              Font = new Font("Microsoft YaHei UI", (float)Math.Round(StudioUi.FontBody * d), FontStyle.Regular, GraphicsUnit.Pixel),
+              TextAlign = ContentAlignment.MiddleCenter,
+              ForeColor = StudioUi.Ink,
+              BackColor = StudioUi.Page,
+              Bounds = new Rectangle(Px(16), Px(20), Px(304), Px(44))
+            };
+            var stop = new StudioButton(d, "停止", null, () => { t.Stop(); f.Close(); }) { BackColor = StudioUi.Page };
+            stop.SetBounds(Px(118), Px(80), Px(100), Px(StudioUi.BtnHeight));
             t.Tick += (s, e) => { if (--rem <= 0) { t.Stop(); f.Close(); } else lbl.Text = $"模拟除尘中，剩余 {rem} 秒…"; };
             f.Controls.AddRange(new Control[] { lbl, stop });
+            f.Disposed += (s, e) => lbl.Font?.Dispose();
             t.Start();
             f.ShowDialog(owner ?? host.owner);
           }
@@ -620,7 +659,7 @@ namespace OmenSuperHub {
       public CommandResult SetPublishingPaused(bool paused) { pubPaused = paused; RaiseChanged(); return CommandResult.Success(); }
       public CommandResult SetAutoStart(bool on) { autoStart = on; RaiseChanged(); return CommandResult.Success(); }
       public CommandResult SetCustomIcon(string mode) { customIcon = mode ?? "original"; RaiseChanged(); return CommandResult.Success(); }
-      public void OpenHelp() { MessageBox.Show(host.owner, "当前为只读预览模式，不会改动现用配置或硬件状态。", "OSH 预览"); }
+      public void OpenHelp() { StudioDialog.Show(host.owner, "当前为只读预览模式，不会改动现用配置或硬件状态。", "OSH 预览", MessageBoxButtons.OK, MessageBoxIcon.Information); }
     }
   }
 }

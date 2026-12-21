@@ -95,7 +95,7 @@ namespace OmenSuperHub {
         if (save.ShowDialog(this) != DialogResult.OK) return;
         try {
           SettingsBackup.Export(save.FileName);
-          MessageBox.Show(this, "备份已保存并通过回读校验。\r\n" + save.FileName, Text,
+          StudioDialog.Show(this, "备份已保存并通过回读校验。\r\n" + save.FileName, Text,
             MessageBoxButtons.OK, MessageBoxIcon.Information);
         } catch (Exception ex) { Error(ex); }
       }
@@ -152,11 +152,11 @@ namespace OmenSuperHub {
       try {
         if (preview) {
           SettingsBackup.Rehearse(selected);
-          MessageBox.Show(this, "隔离演练通过。已核对预设和配置文件，未更改现用配置。", Text,
+          StudioDialog.Show(this, "隔离演练通过。已核对预设和配置文件，未更改现用配置。", Text,
             MessageBoxButtons.OK, MessageBoxIcon.Information);
           return;
         }
-        if (MessageBox.Show(this, Summary(selected) + "\r\n\r\n恢复前会将当前设置自动备份到\r\n" +
+        if (StudioDialog.Show(this, Summary(selected) + "\r\n\r\n恢复前会将当前设置自动备份到\r\n" +
             SettingsBackup.BackupFolder + "\r\n\r\n恢复后将重新启动 OSH，应用所选档位的功耗、频率和风扇设置。确定恢复？", Text,
             MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
         SettingsBackup.Restore(selected);
@@ -164,7 +164,7 @@ namespace OmenSuperHub {
       } catch (Exception ex) { Error(ex); }
     }
 
-    void Error(Exception ex) => MessageBox.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    void Error(Exception ex) => StudioDialog.Show(this, ex.Message, Text, MessageBoxButtons.OK, MessageBoxIcon.Warning);
 
     protected override void Dispose(bool disposing) {
       base.Dispose(disposing);

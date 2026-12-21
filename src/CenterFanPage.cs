@@ -14,7 +14,7 @@ namespace OmenSuperHub {
     readonly StudioButton[] quickRpmBtns = new StudioButton[4];
     readonly int[] quickRpmValues = { 2000, 3000, 4000, 5000 };
     readonly string[] respKeys = { "realtime", "high", "medium", "low" };
-    readonly ToolTip tip = new ToolTip { InitialDelay = 320, ReshowDelay = 120 };
+    readonly StudioToolTip tip = new StudioToolTip(320, 120);
 
     IControlActions actions;
     ControlSnapshot snap;
@@ -24,10 +24,12 @@ namespace OmenSuperHub {
     string gesturePreset;
     bool manualEditing, syncing;
     int draftRpm = 3000;
-    string lastCurveTip;
-    bool hoverCurveBadge;
+    string lastTipText;
+    int hoverInfoZone; // 0=none, 1=protectInfo, 2=cleanInfo
+    RectangleF protectInfoRect, cleanInfoRect;
 
-    internal Action OpenCurveMenu, OpenCurveLibrary;
+    internal Action<Control> OpenCurveMenu;
+    internal Action OpenCurveLibrary;
     internal Action<string> RequestPresetSwitch;
     internal Action<string, bool, bool, int> NotifyToast;
     internal bool IsDraggingSlider => rpmSlider.IsDragging;
@@ -47,19 +49,19 @@ namespace OmenSuperHub {
       BackColor = Page;
 
       presetPicker = new StudioPresetPicker(dpi) { BackColor = Page };
-      presetPicker.SetBounds(Px(615), Px(20), Px(202), Px(34));
+      presetPicker.SetBounds(Px(600), Px(20), Px(202), Px(BtnHeight));
       presetPicker.PresetSelected += key => RequestPresetSwitch?.Invoke(key);
       Controls.Add(presetPicker);
 
-      // Card 1 (y=96, h=150): Mode segmented
+      // Card 1 (x=16, y=96, w=786, h=152): Mode segmented (top padding 16px, right aligned to 782)
       modeSeg = new StudioSegmented(dpi, new[] { "自动", "狂暴", "手动" }) { BackColor = Card };
-      modeSeg.SetBounds(Px(356), Px(120), Px(440), Px(38));
+      modeSeg.SetBounds(Px(356), Px(140), Px(426), Px(34));
       modeSeg.SelectionChanged += OnModeSelected;
       Controls.Add(modeSeg);
 
-      // Card 2 (y=262, h=212): Auto curves + response speed OR Manual RPM OR Max status
+      // Card 2 (x=16, y=264, w=786, h=206): Auto curves + response speed OR Manual RPM OR Max status
       respSeg = new StudioSegmented(dpi, new[] { "实时", "高", "中", "低" }) { BackColor = Card };
-      respSeg.SetBounds(Px(568), Px(274), Px(228), Px(30));
+      respSeg.SetBounds(Px(554), Px(280), Px(228), Px(30));
       respSeg.SelectionChanged += OnResponseSelected;
       Controls.Add(respSeg);
 
@@ -67,19 +69,19 @@ namespace OmenSuperHub {
         BackColor = Card,
         AccessibleName = "原版自动风扇曲线"
       };
-      tableSeg.SetBounds(Px(36), Px(318), Px(330), Px(36));
+      tableSeg.SetBounds(Px(36), Px(324), Px(312), Px(BtnHeight));
       tableSeg.SelectionChanged += OnTableSelected;
       Controls.Add(tableSeg);
 
-      quickCurveBtn = Btn("快速切换曲线", "curve", 488, 318, 150, 36, () => OpenCurveMenu?.Invoke(), Card);
-      libraryBtn = Btn("打开曲线库", "layout", 648, 318, 148, 36, () => OpenCurveLibrary?.Invoke(), Card);
+      quickCurveBtn = Btn("快速切换曲线", "curve", 474, 324, 150, BtnHeight, () => OpenCurveMenu?.Invoke(quickCurveBtn), Card);
+      libraryBtn = Btn("打开曲线库", "layout", 634, 324, 148, BtnHeight, () => OpenCurveLibrary?.Invoke(), Card);
       libraryBtn.Primary = true;
 
       rpmSlider = new StudioSlider(dpi, 0, 6000, " RPM", () => Mint) {
         BackColor = Card, Step = 100, LabelWidth = 84,
         Formatter = v => v == 0 ? "0 RPM" : v + " RPM"
       };
-      rpmSlider.SetBounds(Px(36), Px(320), Px(760), Px(36));
+      rpmSlider.SetBounds(Px(36), Px(322), Px(746), Px(36));
       rpmSlider.BeginGesture += () => {
         gestureVersion = presetVersion;
         gesturePreset = snap?.CurrentPreset ?? lastPresetKey;
@@ -121,20 +123,20 @@ namespace OmenSuperHub {
         quickRpmBtns[i] = b;
       }
 
-      backAutoBtn = Btn("切回自动调速", "fan", 648, 336, 148, 36, () => {
+      backAutoBtn = Btn("切回自动调速", "fan", 634, 326, 148, BtnHeight, () => {
         if (actions == null) return;
         manualEditing = false;
         ApplyResult(actions.SetFanAuto(), "已恢复自动温控调速");
       }, Card);
       backAutoBtn.Primary = true;
 
-      // Card 3 (y=490, h=162): High-temp protect toggle & Dust clean button
-      protectToggle = new StudioToggle(dpi) { Text = "", BackColor = Card };
-      protectToggle.SetBounds(Px(746), Px(530), Px(50), Px(32));
+      // Card 3 (x=16, y=486, w=786, h=172): High-temp protect toggle & Dust clean button (SettingsRow)
+      protectToggle = new StudioToggle(dpi) { Text = "", AccessibleName = "高温自动保护", BackColor = Card };
+      protectToggle.SetBounds(Px(738), Px(545), Px(44), Px(30));
       protectToggle.CheckedChanged += OnProtectToggled;
       Controls.Add(protectToggle);
 
-      cleanBtn = Btn("开始除尘…", "fan", 666, 602, 130, 34, OnStartClean, Card);
+      cleanBtn = Btn("开始除尘…", "fan", 640, 604, 142, BtnHeight, OnStartClean, Card);
 
       tip.SetToolTip(modeSeg, "选择自动曲线、全速狂暴或手动定速");
       tip.SetToolTip(respSeg, "调整自动风扇跟踪温度变化的响应速度（保存至当前预设）");
@@ -302,9 +304,9 @@ namespace OmenSuperHub {
       if (syncing || actions == null) return;
       bool nextVal = protectToggle.Checked;
       if (!nextVal) {
-        if (MessageBox.Show(FindForm(),
+        if (StudioDialog.Show(FindForm(),
             "关闭高温自动保护后，手动低转速下 CPU 接近温度上限时将不再自动切回降温曲线。\n\n确定要关闭吗？",
-            "关闭高温自动保护", MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) {
+            "关闭高温自动保护", MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) {
           syncing = true;
           try { protectToggle.SetCheckedSilent(true); } finally { syncing = false; }
           return;
@@ -328,25 +330,29 @@ namespace OmenSuperHub {
 
     protected override void OnMouseMove(MouseEventArgs e) {
       base.OnMouseMove(e);
-      if (viewMode == FanControlMode.Auto && !string.IsNullOrEmpty(snap?.ActiveCurveName)) {
-        float lx = e.X / dpi, ly = e.Y / dpi;
-        bool inBadge = lx >= 198 && lx <= 476 && ly >= 274 && ly <= 304;
-        if (inBadge != hoverCurveBadge) {
-          hoverCurveBadge = inBadge;
-          string wanted = inBadge ? "当前生效曲线库：" + snap.ActiveCurveName : "";
-          if (lastCurveTip != wanted) { lastCurveTip = wanted; tip.SetToolTip(this, wanted); }
-        }
-      } else if (hoverCurveBadge) {
-        hoverCurveBadge = false;
-        if (!string.IsNullOrEmpty(lastCurveTip)) { lastCurveTip = ""; tip.SetToolTip(this, ""); }
+      float lx = e.X / dpi, ly = e.Y / dpi;
+      int nextZone = 0;
+      string wanted = "";
+      if (!protectInfoRect.IsEmpty && protectInfoRect.Contains(lx, ly)) {
+        nextZone = 1;
+        wanted = "手动低转速下 CPU 接近温度上限时，自动接管并切回「自动 + 降温曲线」（关闭需二次确认）。";
+      } else if (!cleanInfoRect.IsEmpty && cleanInfoRect.Contains(lx, ly)) {
+        nextZone = 2;
+        wanted = "反转风扇排出散热鳍片积灰，执行期间将暂停调速与预设切换，可随时点击停止。";
+      }
+      if (nextZone != hoverInfoZone) {
+        hoverInfoZone = nextZone;
+        if (lastTipText != wanted) { lastTipText = wanted; tip.SetToolTip(this, wanted); }
+        Invalidate();
       }
     }
 
     protected override void OnMouseLeave(EventArgs e) {
       base.OnMouseLeave(e);
-      if (hoverCurveBadge) {
-        hoverCurveBadge = false;
-        if (!string.IsNullOrEmpty(lastCurveTip)) { lastCurveTip = ""; tip.SetToolTip(this, ""); }
+      if (hoverInfoZone != 0) {
+        hoverInfoZone = 0;
+        if (!string.IsNullOrEmpty(lastTipText)) { lastTipText = ""; tip.SetToolTip(this, ""); }
+        Invalidate();
       }
     }
 
@@ -357,85 +363,83 @@ namespace OmenSuperHub {
       PaintMicaCanvas(g, 1032, 674);
       g.TranslateTransform(188, 0);
 
-      Label(g, "风扇与散热", 16, 16, 260, 42, 24, Ink, true);
-      Label(g, "管理自动曲线、响应速度、手动固定转速与散热维护，更改同步至托盘菜单。", 17, 58, 640, 24, 13, Muted);
+      Label(g, "风扇与散热", 16, 14, 260, 42, FontTitle, Ink, true);
+      Label(g, "管理自动曲线、响应速度、手动固定转速与散热维护，更改同步至托盘菜单。", 17, 58, 600, 24, FontBody, Muted);
 
-      // Card 1: Fan Mode (y=96, h=150)
-      FluentCard(g, 16, 96, 801, 150, 8);
-      Icon(g, "fan", Mint, 36, 114, 18);
-      Label(g, "当前转速", 60, 108, 120, 30, 14, Muted);
+      // Card 1: Fan Mode (16, 96, 786, 152)
+      FluentCard(g, 16, 96, SubPageCardW, 152, CardRadius);
+      Icon(g, "fan", Muted, 36, 118, 16);
+      Label(g, "当前转速", 58, 112, 120, 28, FontBody, Muted);
       string rpmText = snap?.Reading?.FanRpm != null ? snap.Reading.FanRpm.Value.ToString("0") : "—";
-      Metric(g, rpmText, "RPM", 36, 188, 34, 15, Ink);
+      Metric(g, rpmText, "RPM", 36, 186, FontMetric, 14, Ink);
       string liveTag = snap == null ? "—" : snap.FanModeLabel();
       bool warnTag = snap?.FanMode == FanControlMode.Max || snap?.FanCleaning == true;
-      Badge(g, liveTag, 36, 204, warnTag ? Warn : Mint, warnTag ? Warn : AccentText, 240);
+      Badge(g, liveTag, 36, 204, warnTag ? Warn : (Color?)null, warnTag ? Warn : (Color?)null, 240);
 
-      Label(g, "风扇控制模式", 356, 99, 200, 20, 12.5f, Soft, true);
+      Label(g, "风扇控制模式", 356, 112, 200, 24, FontCaption, Soft, false);
       string modeDesc = snap?.FanCleaning == true
-        ? "正在执行反转除尘流程，结束后将自动恢复原有的风扇控制模式。"
+        ? "反转除尘进行中，结束后自动恢复原风扇模式。"
         : viewMode == FanControlMode.Auto
-          ? "按 CPU / GPU 平滑温度动态匹配风扇曲线，兼顾安静与降温。"
+          ? "按 CPU / GPU 温度动态匹配风扇曲线。"
           : viewMode == FanControlMode.Max
-            ? "强制硬件以最高转速运行，适合游戏或高负载下快速排热。"
-            : "拖动下方滑块或点击快捷转速，松手后单次写入转速（按 Esc 取消）。";
-      Label(g, modeDesc, 356, 166, 444, 38, 12.5f, Muted);
+            ? "强制全速运转，适合高负载下快速排热。"
+            : "拖动滑块或点选转速档位，松手即写入硬件。";
+      Label(g, modeDesc, 356, 186, 426, 26, FontCaption, Muted);
 
-      // Card 2: Context Card (y=262, h=212)
-      FluentCard(g, 16, 262, 801, 212, 8);
+      // Card 2: Context Card (16, 264, 786, 206)
+      FluentCard(g, 16, 264, SubPageCardW, 206, CardRadius);
       if (viewMode == FanControlMode.Auto) {
-        Label(g, "自动调速曲线", 36, 274, 156, 30, 15, Ink, true);
-        if (!string.IsNullOrEmpty(snap?.ActiveCurveName)) {
-          string bText = "曲线库 · " + snap.ActiveCurveName;
-          Badge(g, bText, 196, 277, Success, Success, 276);
-        }
-        Label(g, "响应速度", 494, 274, 68, 30, 12.5f, Soft, false, StringAlignment.Far);
+        Label(g, "自动调速曲线", 36, 280, 180, 28, FontCardTitle, Ink, true);
+        Label(g, "响应速度", 482, 280, 64, 28, FontCaption, Soft, false, StringAlignment.Far);
 
         string curveNote = !string.IsNullOrEmpty(snap?.ActiveCurveName)
-          ? "当前由曲线库接管；点选上方「静音 / 降温 / 自定义」将解除曲线库绑定（库内曲线不会删除）"
-          : "点选「静音 / 降温 / 自定义」切换原版曲线，或从右侧曲线库绑定精细温度曲线";
-        Label(g, curveNote, 36, 366, 756, 24, 12.5f, Muted);
-        using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 404, 796, 404);
-        Label(g, "当前生效", 36, 420, 84, 30, 13, Soft);
-        Label(g, snap?.CurveDisplayName() ?? "—", 122, 420, 340, 30, 14, Ink, true);
-        Label(g, snap?.IsCustomPreset == true ? "仅影响当前自定义预设的曲线绑定" : "当前为内置预设，切回自定义预设后可绑定曲线库",
-          460, 420, 336, 30, 12, Soft, false, StringAlignment.Far);
+          ? "当前由曲线库接管；点选「静音 / 降温 / 自定义」将解除绑定"
+          : "点选原版曲线或从右侧曲线库绑定精细温度曲线";
+        Label(g, curveNote, 36, 368, 746, 22, FontCaption, Soft);
+        using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 402, 782, 402);
+        Label(g, "当前生效", 36, 418, 80, 30, FontCaption, Soft);
+        Label(g, snap?.CurveDisplayName() ?? "—", 118, 418, 340, 30, FontBody, Ink, true);
+        Label(g, snap?.IsCustomPreset == true ? "仅影响当前自定义预设" : "内置预设不支持绑定曲线库",
+          456, 418, 326, 30, FontCaption, Soft, false, StringAlignment.Far);
       } else if (viewMode == FanControlMode.Manual) {
-        Label(g, "手动目标转速", 36, 276, 200, 30, 15, Ink, true);
+        Label(g, "手动目标转速", 36, 280, 200, 28, FontCardTitle, Ink, true);
         string statusPill = manualEditing
           ? $"草稿 {draftRpm} RPM · 未提交"
           : (snap?.FanMode == FanControlMode.Manual ? $"已生效 · {snap.ManualRpm} RPM" : "等待设定");
         float sw = BadgeWidth(g, statusPill, 240);
-        Badge(g, statusPill, 796 - sw, 279, manualEditing ? Warn : Mint, manualEditing ? Warn : AccentText, 240);
-        Label(g, "步进 100 RPM · 松手即下发一次硬件指令 · 拖动中按 Esc 或切预设将放弃更改", 36, 424, 756, 26, 12.5f, Muted);
+        Badge(g, statusPill, 782 - sw, 283, manualEditing ? Warn : (Color?)null, manualEditing ? Warn : (Color?)null, 240);
+        Label(g, "步进 100 RPM · 松手下发 · 按 Esc 取消拖动", 36, 424, 746, 24, FontCaption, Soft);
       } else {
-        Label(g, "狂暴全速模式运行中", 36, 282, 300, 30, 15, Ink, true);
-        Label(g, "当前由硬件全速模式接管散热，原有温度曲线设置已完整保留，切回「自动」后立即恢复。", 36, 326, 590, 46, 13, Muted);
-        using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 404, 796, 404);
-        Label(g, "保留曲线", 36, 420, 84, 30, 13, Soft);
-        Label(g, snap?.CurveDisplayName() ?? "—", 122, 420, 420, 30, 14, Ink, true);
+        Label(g, "狂暴全速模式运行中", 36, 280, 300, 28, FontCardTitle, Ink, true);
+        Label(g, "硬件全速散热中，原有温度曲线已保留，切回「自动」立即恢复。", 36, 326, 580, 36, FontBody, Muted);
+        using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 402, 782, 402);
+        Label(g, "保留曲线", 36, 418, 80, 30, FontCaption, Soft);
+        Label(g, snap?.CurveDisplayName() ?? "—", 118, 418, 420, 30, FontBody, Ink, true);
       }
 
-      // Card 3: Safety & Maintenance (y=490, h=162)
-      FluentCard(g, 16, 490, 801, 162, 8);
-      Label(g, "散热安全与维护", 36, 500, 220, 26, 15, Ink, true);
+      // Card 3: Safety & Maintenance (16, 486, 786, 172) — unified SettingsRow + hover info icons
+      FluentCard(g, 16, 486, SubPageCardW, 172, CardRadius);
+      Label(g, "散热安全与维护", 36, 502, 220, 28, FontCardTitle, Ink, true);
 
       bool prot = snap?.AutoFanProtect != false;
-      Label(g, "高温自动保护", 36, 530, 118, 22, 13.5f, Ink, true);
-      Badge(g, prot ? "已开启" : "已关闭", 156, 531, prot ? Success : Warn, prot ? Success : Warn);
-      Label(g, "手动低转速下 CPU 接近温度上限时自动接管并切回「自动 + 降温曲线」（关闭需确认）",
-        36, 554, 690, 22, 12, Muted);
-
-      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 586, 796, 586);
+      float protEnd = SettingsRow(g, 36, 532, 746, "高温自动保护", "CPU 逼近温度上限时自动切回降温曲线", 64, true, 56);
+      float protInfoX = protEnd;
+      if (!prot) {
+        float bw = Badge(g, "已关闭", protEnd + 2, 539, Warn, Warn);
+        protInfoX = protEnd + bw + 8;
+      }
+      protectInfoRect = new RectangleF(protInfoX - 3, 539, 20, 20);
+      InfoGlyph(g, protInfoX, 543, hoverInfoZone == 1);
 
       if (actions?.Capabilities?.HasFanClean == true) {
         int cleanSec = Math.Max(5, (actions.Capabilities.FanCleanDurationMs + 500) / 1000);
         string cleanTitle = actions.Capabilities.FanCleanLegacy ? "风扇除尘（兼容模式）" : "风扇反转除尘";
-        Label(g, cleanTitle, 36, 598, 220, 22, 13.5f, Ink, true);
-        Label(g, $"反转排出散热鳍片积灰（约 {cleanSec} 秒），执行期间暂停调速与预设切换，可随时停止。",
-          36, 622, 616, 22, 12, Muted);
+        float cleanEnd = SettingsRow(g, 36, 592, 746, cleanTitle, $"反转排出散热鳍片积灰（约 {cleanSec} 秒）", 160, false, 56);
+        cleanInfoRect = new RectangleF(cleanEnd - 3, 599, 20, 20);
+        InfoGlyph(g, cleanEnd, 603, hoverInfoZone == 2);
       } else {
-        Label(g, "风扇反转除尘", 36, 598, 200, 22, 13.5f, Soft, true);
-        Label(g, "当前机型 BIOS 未暴露风扇反转除尘能力，此维护项已自动隐藏。", 36, 622, 740, 22, 12, Soft);
+        cleanInfoRect = RectangleF.Empty;
+        SettingsRow(g, 36, 592, 746, "风扇反转除尘", "当前机型 BIOS 未提供反转除尘能力", 0, false, 56);
       }
     }
 
