@@ -15,7 +15,7 @@
 
 > **GPL-3.0 衍生作品声明（修改说明）**  
 > 本项目是基于 **[breadeding/OmenSuperHub](https://github.com/breadeding/OmenSuperHub)**（上游基线 commit `a6ab698`）修改与扩展的衍生开源版本，继续遵循 **GNU General Public License v3.0 ([LICENSE](LICENSE))** 开源发布。  
-> 主要新增与修改（2026-12）：整合纯原生 Win11 Fluent 2 深浅双主题控制中心、原生 GDI ClearType 物理像素清晰文字渲染、按需 `DwmFlush()` 120Hz VSync 动效与惯性平滑滚动、内置透明硬件监控悬浮窗（14 款外观与自定义布局编辑器）、7 天本地 CSV 历史与预设对比窗口、5 档自定义预设与独立风扇曲线库 (`FanCurves.json`)、BIOS 显卡模式 + 内置屏实际输出双层检测 (`DisplayConfig` CCD)、OMEN 物理键与全局快捷键管理、设置加密/导入导出备份，以及多轮高 DPI、唤醒恢复与 GDI 句柄稳定性加固。
+> 主要新增与修改（2026-12）：整合纯原生 Win11 Fluent 2 深浅双主题控制中心（无色差一体标题栏、`Segoe Fluent Icons`、三态外观跟随系统/浅色/深色、隐形细滚条虚拟平滑滚动、分层柔影 Toast 与滑块拖动气泡、深浅自适应弹窗/提示框、自适应趋势图与 270° 风扇弧盘）、原生 GDI ClearType 物理像素清晰文字渲染、按需 `DwmFlush()` 120Hz VSync 动效引擎、内置透明硬件监控悬浮窗（14 款外观与自定义布局编辑器）、7 天本地 CSV 历史与预设对比窗口、5 档自定义预设与独立风扇曲线库 (`FanCurves.json`)、BIOS 显卡模式 + 内置屏实际输出双层检测 (`DisplayConfig` CCD)、OMEN 物理键与全局快捷键管理、设置加密/导入导出备份，以及多轮高 DPI、唤醒恢复与 GDI 句柄稳定性加固。
 
 ---
 
@@ -38,10 +38,10 @@
 ## 核心特性
 
 ### 1. 纯原生 Win11 Fluent 2 (Mica) 控制中心（零 WebView2）
-- **低占用、零浏览器内核**：纯 C# + .NET Framework 4.8 WinForms + Win11 DWM Mica，左键点击系统托盘图标直开控制中心，同时**完整保留原版右键托盘菜单**并与控制中心双向实时同步。
-- **高 DPI 刀锋锐利清晰度**：文字渲染脱离 `ScaleTransform` 缩放矩阵，按物理整数像素坐标使用 Win32 原生 GDI ClearType (`TextRenderer.DrawText`) 绘制，并缓存 Mica 背景位图与物理字号 `Font`。
-- **原生硬件 VSync 跟手动效**：基于 `dwmapi.dll!DwmFlush()` + `NativeWindow` 按需驱动，**静止时线程彻底挂起（0% CPU、零唤醒、不改系统时钟精度）**；交互时 60/120/144/165Hz 屏跑原生满帧，240Hz 屏锁相 `120.0 FPS` 驱动平滑惯性滚动、左侧导航条弹性滑行、开关与分段控件微动效。
-- **深浅双主题一键热切换**，支持窗口键盘快捷键（`Ctrl+1..6` 切页、`Ctrl+H` 开历史、`F5` 刷新诊断、`Esc` 关闭）。
+- **低占用、零浏览器内核**：纯 C# + .NET Framework 4.8 WinForms + Win11 DWM 无色差一体标题栏与 `Segoe Fluent Icons`，左键点击系统托盘图标直开控制中心，同时**完整保留原版右键托盘菜单**并与控制中心双向实时同步。
+- **高 DPI 刀锋锐利清晰度**：文字渲染脱离 `ScaleTransform` 缩放矩阵，按物理整数像素坐标使用 Win32 原生 GDI ClearType (`TextRenderer.DrawText`) 绘制，并缓存 Mica 背景位图与物理字号 `Font`；弹窗、输入框与悬停提示 (`StudioDialog` / `StudioTextBox` / `StudioToolTip`) 全面原生深浅自适应。
+- **原生硬件 VSync 跟手动效与隐形细滚条**：基于 `dwmapi.dll!DwmFlush()` + `NativeWindow` 按需驱动（**静止时 0% CPU、零唤醒、不改系统时钟精度**）；交互时 60/120/144/165Hz 屏跑原生满帧，240Hz 屏锁相 `120.0 FPS`，驱动**虚拟平滑惯性滚动 + 自动隐藏细滚条**、160ms 页签上滑切换、左侧导航条弹性滑行、83ms Hover 过渡、折叠卡片平滑伸缩与 **分层柔影 (`UpdateLayeredWindow`) Toast / 滑块拖动数值气泡**。
+- **高密度首页总览与自适应趋势图**：5 档预设卡片直显功率与曲线副标题；硬件趋势图支持自适应 Y 轴、右侧无重叠最新值胶囊与浮动柔影悬停读数；运行状态卡提供 **270° 风扇转速弧形仪表盘**（300ms 缓动）、内存占用条与 CPU/GPU 实时功耗双栏；1Hz 局部脏矩形刷新并支持「跟随系统 / 浅色 / 深色」三态外观与窗口快捷键（`Ctrl+1..6`、`Ctrl+H`、`F5`、`Esc`）。
 
 ### 2. 风扇、性能、显卡与键位日常闭环
 - **5 档自定义预设与独立风扇曲线库**：支持自定义预设重命名（右键卡片），独立管理多套 CPU/GPU 双曲线 (`FanCurves.json`)，与原版 `.txt` 曲线模板解耦；支持自动/狂暴/手动定速（松手单次提交、`Esc` 撤销）、响应速度、高温自动保护与风扇反转除尘。
