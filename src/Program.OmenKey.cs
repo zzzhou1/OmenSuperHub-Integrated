@@ -120,11 +120,14 @@ namespace OmenSuperHub {
       CloseFormField(ref omenKeyShortcutForm, keepForm);
     }
 
-    static void HandleOmenKeyAction() {
-      if (!omenKeyTriggered) return;
+    static long omenKeyPendingToken;
+    static long omenKeyTokenSeq;
+    static int omenKeyActionVersion;
 
-      omenKeyTriggered = false;
-      if (phaseBusy || restartAfterRestore) return;
+    static void HandleOmenKeyAction(long token, int capturedActionVer) {
+      if (Interlocked.CompareExchange(ref omenKeyPendingToken, 0, token) != token) return;
+      if (monitorClosing || monitorSleeping || phaseBusy || restartAfterRestore) return;
+      if (capturedActionVer != Volatile.Read(ref omenKeyActionVersion)) return;
       switch (omenKey) {
         case OmenKeyActions.Overlay:
           ToggleFloatingBar();
@@ -142,8 +145,11 @@ namespace OmenSuperHub {
     }
 
     static void ApplyOmenKeyAction(string action, bool save = true) {
+      Interlocked.Increment(ref omenKeyActionVersion);
+      Interlocked.Exchange(ref omenKeyPendingToken, 0);
       omenKey = OmenKeyActions.IsKnown(action) ? action : OmenKeyActions.Default;
-      checkFloatingTimer.Enabled = OmenKeyActions.UsesPipe(omenKey);
+      if (OmenKeyActions.UsesPipe(omenKey)) StartOmenKeyPipe();
+      else StopOmenKeyPipe();
 
       OmenKeyOff();
       if (omenKey != OmenKeyActions.None)
@@ -199,7 +205,7 @@ namespace OmenSuperHub {
 
     static void LaunchOmenKeyApp() {
       if (!IsOmenKeyAppTargetAvailable()) {
-        MessageBox.Show(Application.OpenForms.OfType<HelpForm>().FirstOrDefault(), Strings.OmenKeyAppNotFound, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        StudioDialog.Show(DialogOwner, Strings.OmenKeyAppNotFound, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return;
       }
 
@@ -223,7 +229,7 @@ namespace OmenSuperHub {
         }
       } catch (Exception ex) {
         Logger.Error($"Failed to launch Omen key app: {ex.Message}");
-        MessageBox.Show(Application.OpenForms.OfType<HelpForm>().FirstOrDefault(), Strings.OmenKeyAppLaunchFailed(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        StudioDialog.Show(DialogOwner, Strings.OmenKeyAppLaunchFailed(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
       }
     }
 
@@ -350,23 +356,38 @@ namespace OmenSuperHub {
       trayIcon.ShowBalloonTip(3000);
     }
 
-    static Form CreateOmenKeyDialog(string title, int width, int height, bool keyPreview, Action clearRef) {
+    static Form CreateOmenKeyDialog(string title, int logicalW, int logicalH, bool keyPreview, Action clearRef) {
       CloseOtherOmenKeyForms(null);
+      float dpi = StudioUi.Dpi();
       var form = new Form {
-        Text = title, StartPosition = FormStartPosition.CenterScreen,
-        Width = width, Height = height,
-        MinimizeBox = false, MaximizeBox = false, ShowIcon = false, KeyPreview = keyPreview
+        Text = title,
+        StartPosition = FormStartPosition.CenterScreen,
+        FormBorderStyle = FormBorderStyle.FixedDialog,
+        AutoScaleMode = AutoScaleMode.None,
+        ClientSize = new System.Drawing.Size((int)Math.Round(logicalW * dpi), (int)Math.Round(logicalH * dpi)),
+        BackColor = StudioUi.Page,
+        ForeColor = StudioUi.Ink,
+        Icon = Properties.Resources.fan,
+        MinimizeBox = false,
+        MaximizeBox = false,
+        ShowInTaskbar = false,
+        KeyPreview = keyPreview
       };
+      StudioUi.CaptionTheme(form);
       form.FormClosed += (s, e) => { clearRef(); NotifyControlStateChanged(); };
       return form;
     }
 
-    static Button CreateDialogButton(string text, int left, int top, int height = 32, bool enabled = true,
-        AnchorStyles anchor = AnchorStyles.Bottom | AnchorStyles.Right, DialogResult result = DialogResult.None) {
-      return new Button {
-        Text = text, Width = 92, Height = height, Left = left, Top = top,
-        Anchor = anchor, Enabled = enabled, DialogResult = result
+    static StudioButton CreateStudioDlgButton(float dpi, string text, int x, int y, int w, int h,
+        bool primary = false, bool enabled = true, DialogResult result = DialogResult.None, Action click = null) {
+      var btn = new StudioButton(dpi, text, primary ? "check" : null, click) {
+        Primary = primary,
+        Enabled = enabled,
+        DialogResult = result,
+        BackColor = StudioUi.SurfaceAlt
       };
+      btn.SetBounds((int)Math.Round(x * dpi), (int)Math.Round(y * dpi), (int)Math.Round(w * dpi), (int)Math.Round(h * dpi));
+      return btn;
     }
 
     static void CommitOmenKeyApp(string path, string name, Form form) {
@@ -386,24 +407,38 @@ namespace OmenSuperHub {
         ActivateForm(omenKeyDesktopAppForm);
         return;
       }
+      float dpi = StudioUi.Dpi();
+      int Px(int v) => (int)Math.Round(v * dpi);
       Form form = null;
-      form = CreateOmenKeyDialog(Strings.OmenKeySelectDesktopApp, 720, 240, false, () => {
+      form = CreateOmenKeyDialog(Strings.OmenKeySelectDesktopApp, 560, 210, false, () => {
         if (ReferenceEquals(omenKeyDesktopAppForm, form)) omenKeyDesktopAppForm = null;
       });
       omenKeyDesktopAppForm = form;
 
-      var promptLabel = new Label { Left = 12, Top = 12, Width = form.ClientSize.Width - 24, Height = 36, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, Text = Strings.OmenKeySelectApp };
-      var pathBox = new TextBox { Left = 12, Top = promptLabel.Bottom + 8, Width = form.ClientSize.Width - 124, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, Text = omenKeyAppPath };
-      var browseButton = CreateDialogButton("浏览...", form.ClientSize.Width - 104, pathBox.Top - 1, 30, true, AnchorStyles.Top | AnchorStyles.Right);
-      var fileNameLabel = new Label { Left = 12, Top = pathBox.Bottom + 10, Width = form.ClientSize.Width - 24, Height = 24, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, ForeColor = System.Drawing.Color.FromArgb(70, 70, 70), Text = GetOmenKeyAppDisplayName() };
-      var okButton = CreateDialogButton(Strings.OK, form.ClientSize.Width - 304, form.ClientSize.Height - 44);
-      var cancelButton = CreateDialogButton(Strings.Cancel, form.ClientSize.Width - 204, form.ClientSize.Height - 44, result: DialogResult.Cancel);
-      cancelButton.Click += (s, e) => form.Close();
+      string previewText = GetOmenKeyAppDisplayName();
+      form.Paint += (s, e) => {
+        var g = e.Graphics;
+        StudioUi.Begin(g, dpi);
+        StudioUi.Label(g, Strings.OmenKeySelectApp, 20, 16, 520, 24, StudioUi.FontBody, StudioUi.Ink);
+        StudioUi.Label(g, previewText, 20, 96, 520, 24, StudioUi.FontCaption, StudioUi.Muted);
+        using (var fb = new System.Drawing.SolidBrush(StudioUi.SurfaceAlt)) g.FillRectangle(fb, 0, 146, 560, 64);
+        using (var pen = new System.Drawing.Pen(StudioUi.Divider, StudioUi.Hair(g))) g.DrawLine(pen, 0, 146, 560, 146);
+      };
+
+      var pathBox = new StudioTextBox(dpi, omenKeyAppPath ?? "") { BackColor = StudioUi.Page };
+      pathBox.SetBounds(Px(20), Px(50), Px(424), Px(36));
+      var browseButton = new StudioButton(dpi, "浏览…", null, null) { BackColor = StudioUi.Page };
+      browseButton.SetBounds(Px(454), Px(52), Px(86), Px(StudioUi.BtnHeight));
+
+      var okButton = CreateStudioDlgButton(dpi, Strings.OK, 356, 162, 88, StudioUi.BtnHeight, primary: true);
+      var cancelButton = CreateStudioDlgButton(dpi, Strings.Cancel, 452, 162, 88, StudioUi.BtnHeight, result: DialogResult.Cancel, click: () => form.Close());
 
       Action refreshPreview = () => {
         string path = pathBox.Text.Trim();
-        fileNameLabel.Text = string.IsNullOrWhiteSpace(path) ? Strings.OmenKeyNoAppSelected : (File.Exists(path) ? Path.GetFileName(path) : path);
+        previewText = string.IsNullOrWhiteSpace(path) ? Strings.OmenKeyNoAppSelected : (File.Exists(path) ? "目标文件：" + Path.GetFileName(path) : path);
         okButton.Enabled = !string.IsNullOrWhiteSpace(path);
+        okButton.Invalidate();
+        form.Invalidate();
       };
 
       browseButton.Click += (s, e) => {
@@ -428,13 +463,13 @@ namespace OmenSuperHub {
       okButton.Click += (s, e) => {
         string selectedPath = pathBox.Text.Trim();
         if (string.IsNullOrWhiteSpace(selectedPath) || !File.Exists(selectedPath)) {
-          MessageBox.Show(form, Strings.OmenKeyAppNotFound, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          StudioDialog.Show(form, Strings.OmenKeyAppNotFound, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return;
         }
         CommitOmenKeyApp(selectedPath, "", form);
       };
 
-      form.Controls.AddRange(new Control[] { promptLabel, pathBox, browseButton, fileNameLabel, okButton, cancelButton });
+      form.Controls.AddRange(new Control[] { pathBox, browseButton, okButton, cancelButton });
       form.CancelButton = cancelButton;
       form.AcceptButton = okButton;
       refreshPreview();
@@ -503,63 +538,92 @@ namespace OmenSuperHub {
         return;
       }
 
+      float dpi = StudioUi.Dpi();
+      int Px(int v) => (int)Math.Round(v * dpi);
       Form form = null;
-      form = CreateOmenKeyDialog(Strings.OmenKeySelectUwpApp, Screen.PrimaryScreen.Bounds.Width / 2, Screen.PrimaryScreen.Bounds.Height / 2, false, () => {
+      form = CreateOmenKeyDialog(Strings.OmenKeySelectUwpApp, 640, 480, false, () => {
         if (ReferenceEquals(omenKeyUwpAppForm, form)) omenKeyUwpAppForm = null;
       });
       omenKeyUwpAppForm = form;
 
-      var searchBox = new TextBox { Left = 12, Top = 12, Width = form.ClientSize.Width - 24, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, Enabled = false };
-      var listView = new ListView {
-        Left = 12, Top = searchBox.Bottom + 8, Width = form.ClientSize.Width - 24, Height = form.ClientSize.Height - 92,
-        Anchor = AnchorStyles.Top | AnchorStyles.Bottom | AnchorStyles.Left | AnchorStyles.Right,
-        View = View.Details, FullRowSelect = true, HideSelection = false, MultiSelect = false
+      form.Paint += (s, e) => {
+        var g = e.Graphics;
+        StudioUi.Begin(g, dpi);
+        StudioUi.Label(g, "搜索并选择要通过 OMEN 键启动的开始菜单 / UWP 应用", 20, 14, 580, 22, StudioUi.FontCaption, StudioUi.Muted);
+        using (var fb = new System.Drawing.SolidBrush(StudioUi.SurfaceAlt)) g.FillRectangle(fb, 0, 416, 640, 64);
+        using (var pen = new System.Drawing.Pen(StudioUi.Divider, StudioUi.Hair(g))) g.DrawLine(pen, 0, 416, 640, 416);
       };
-      listView.Columns.Add(Strings.OmenKeyUwpAppName, listView.Width / 3 - 24);
-      listView.Columns.Add("AppID", listView.Width * 2 / 3 - 24);
-      listView.Items.Add(new ListViewItem("正在读取开始菜单应用列表…"));
 
-      var okButton = CreateDialogButton(Strings.OK, form.ClientSize.Width - 204, form.ClientSize.Height - 39, 36, false);
-      var cancelButton = CreateDialogButton(Strings.Cancel, form.ClientSize.Width - 104, form.ClientSize.Height - 39, 36, result: DialogResult.Cancel);
-      cancelButton.Click += (s, e) => form.Close();
+      var searchBox = new StudioTextBox(dpi, "") { BackColor = StudioUi.Page, Enabled = false };
+      searchBox.SetBounds(Px(20), Px(42), Px(600), Px(36));
+
+      var listBox = new StudioScrollListBox {
+        BorderStyle = BorderStyle.None,
+        DrawMode = DrawMode.OwnerDrawFixed,
+        ItemHeight = Px(34),
+        IntegralHeight = false,
+        BackColor = StudioUi.Card,
+        ForeColor = StudioUi.Ink
+      };
+      listBox.SetBounds(Px(20), Px(88), Px(600), Px(314));
+      listBox.Items.Add("正在读取开始菜单应用列表…");
+      listBox.DrawItem += (s, e) => {
+        if (e.Index < 0 || e.Index >= listBox.Items.Count) return;
+        var g = e.Graphics;
+        bool sel = (e.State & DrawItemState.Selected) != 0;
+        using (var bg = new System.Drawing.SolidBrush(sel ? StudioUi.Selected : StudioUi.Card)) g.FillRectangle(bg, e.Bounds);
+        int pad = Px(10);
+        var item = listBox.Items[e.Index];
+        using (var fName = new System.Drawing.Font("Microsoft YaHei UI", 9.5f))
+        using (var fId = new System.Drawing.Font("Segoe UI", 8.5f)) {
+          if (item is OmenKeyStartApp app) {
+            int nameW = Math.Max(Px(160), (e.Bounds.Width - pad * 3) * 45 / 100);
+            TextRenderer.DrawText(g, app.Name, fName, new System.Drawing.Rectangle(e.Bounds.X + pad, e.Bounds.Y, nameW, e.Bounds.Height),
+              StudioUi.Ink, TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+            TextRenderer.DrawText(g, app.AppId, fId, new System.Drawing.Rectangle(e.Bounds.X + pad * 2 + nameW, e.Bounds.Y, e.Bounds.Width - pad * 3 - nameW, e.Bounds.Height),
+              StudioUi.Soft, TextFormatFlags.VerticalCenter | TextFormatFlags.Right | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix);
+          } else {
+            TextRenderer.DrawText(g, item?.ToString() ?? "", fName, new System.Drawing.Rectangle(e.Bounds.X + pad, e.Bounds.Y, e.Bounds.Width - pad * 2, e.Bounds.Height),
+              StudioUi.Muted, TextFormatFlags.VerticalCenter | TextFormatFlags.NoPrefix);
+          }
+        }
+        using (var pen = new System.Drawing.Pen(StudioUi.Divider, 1f))
+          g.DrawLine(pen, e.Bounds.X + pad, e.Bounds.Bottom - 1, e.Bounds.Right - pad, e.Bounds.Bottom - 1);
+      };
+
+      var okButton = CreateStudioDlgButton(dpi, Strings.OK, 436, 432, 88, StudioUi.BtnHeight, primary: true, enabled: false);
+      var cancelButton = CreateStudioDlgButton(dpi, Strings.Cancel, 532, 432, 88, StudioUi.BtnHeight, result: DialogResult.Cancel, click: () => form.Close());
 
       List<OmenKeyStartApp> apps = new List<OmenKeyStartApp>();
       Action refreshList = () => {
         string filter = searchBox.Text.Trim();
-        listView.BeginUpdate();
-        listView.Items.Clear();
+        listBox.BeginUpdate();
+        listBox.Items.Clear();
+        int matchIdx = -1;
+        string currentAppId = GetOmenKeyUwpAppId();
         foreach (var app in apps.Where(app =>
             string.IsNullOrWhiteSpace(filter) ||
             app.Name.IndexOf(filter, StringComparison.CurrentCultureIgnoreCase) >= 0 ||
             app.AppId.IndexOf(filter, StringComparison.OrdinalIgnoreCase) >= 0)) {
-          var item = new ListViewItem(app.Name);
-          item.SubItems.Add(app.AppId);
-          item.Tag = app;
-          listView.Items.Add(item);
+          int idx = listBox.Items.Add(app);
+          if (matchIdx < 0 && !string.IsNullOrWhiteSpace(currentAppId) && string.Equals(app.AppId, currentAppId, StringComparison.OrdinalIgnoreCase))
+            matchIdx = idx;
         }
-        string currentAppId = GetOmenKeyUwpAppId();
-        foreach (ListViewItem item in listView.Items) {
-          var app = (OmenKeyStartApp)item.Tag;
-          if (!string.IsNullOrWhiteSpace(currentAppId) && string.Equals(app.AppId, currentAppId, StringComparison.OrdinalIgnoreCase)) {
-            item.Selected = true; item.Focused = true; item.EnsureVisible(); break;
-          }
-        }
-        if (listView.SelectedItems.Count == 0 && listView.Items.Count > 0) {
-          listView.Items[0].Selected = true; listView.Items[0].Focused = true;
-        }
-        okButton.Enabled = listView.SelectedItems.Count > 0;
-        listView.EndUpdate();
+        if (listBox.Items.Count > 0) listBox.SelectedIndex = matchIdx >= 0 ? matchIdx : 0;
+        okButton.Enabled = listBox.SelectedItem is OmenKeyStartApp;
+        okButton.Invalidate();
+        listBox.EndUpdate();
       };
 
       searchBox.TextChanged += (s, e) => refreshList();
-      listView.SelectedIndexChanged += (s, e) => okButton.Enabled = listView.SelectedItems.Count > 0 && listView.SelectedItems[0].Tag is OmenKeyStartApp;
-      listView.DoubleClick += (s, e) => { if (listView.SelectedItems.Count > 0 && listView.SelectedItems[0].Tag is OmenKeyStartApp) okButton.PerformClick(); };
+      listBox.SelectedIndexChanged += (s, e) => { okButton.Enabled = listBox.SelectedItem is OmenKeyStartApp; okButton.Invalidate(); };
+      listBox.DoubleClick += (s, e) => { if (listBox.SelectedItem is OmenKeyStartApp) okButton.PerformClick(); };
       okButton.Click += (s, e) => {
-        if (listView.SelectedItems.Count == 0 || !(listView.SelectedItems[0].Tag is OmenKeyStartApp selectedApp)) return;
+        if (!(listBox.SelectedItem is OmenKeyStartApp selectedApp)) return;
         CommitOmenKeyApp(@"shell:AppsFolder\" + selectedApp.AppId, selectedApp.Name, form);
       };
 
-      form.Controls.AddRange(new Control[] { searchBox, listView, okButton, cancelButton });
+      form.Controls.AddRange(new Control[] { searchBox, listBox, okButton, cancelButton });
       form.CancelButton = cancelButton;
       ActivateForm(form);
 
@@ -571,21 +635,21 @@ namespace OmenSuperHub {
           TryPostToOmenDialog(form, () => {
             if (!ReferenceEquals(omenKeyUwpAppForm, form) || loadVer != Volatile.Read(ref omenUwpLoadVersion)) return;
             if (loaded.Count == 0) {
-              MessageBox.Show(form, Strings.OmenKeyUwpNoApps, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Information);
+              StudioDialog.Show(form, Strings.OmenKeyUwpNoApps, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Information);
               form.Close();
               return;
             }
             apps = loaded;
             searchBox.Enabled = true;
             refreshList();
-            searchBox.Focus();
+            searchBox.SelectAllAndFocus();
           });
         } catch (Exception ex) {
           Logger.Error($"Failed to load UWP apps: {ex.Message}");
           if (loadVer != Volatile.Read(ref omenUwpLoadVersion)) return;
           TryPostToOmenDialog(form, () => {
             if (!ReferenceEquals(omenKeyUwpAppForm, form)) return;
-            MessageBox.Show(form, Strings.OmenKeyUwpLoadFailed(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            StudioDialog.Show(form, Strings.OmenKeyUwpLoadFailed(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
             form.Close();
           });
         }
@@ -596,7 +660,7 @@ namespace OmenSuperHub {
       List<ushort> modifierKeys;
       ushort keyCode;
       if (!TryParseOmenKeyShortcut(omenKeyShortcut, out modifierKeys, out keyCode)) {
-        MessageBox.Show(Application.OpenForms.OfType<HelpForm>().FirstOrDefault(), Strings.OmenKeyShortcutNotSet, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        StudioDialog.Show(DialogOwner, Strings.OmenKeyShortcutNotSet, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         return;
       }
 
@@ -614,7 +678,7 @@ namespace OmenSuperHub {
       if (sent != inputs.Count) {
         int error = Marshal.GetLastWin32Error();
         Logger.Error($"Failed to send Omen key shortcut. Sent {sent}/{inputs.Count}, Win32Error={error}");
-        MessageBox.Show(Application.OpenForms.OfType<HelpForm>().FirstOrDefault(), Strings.OmenKeyShortcutSendFailed(error), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
+        StudioDialog.Show(DialogOwner, Strings.OmenKeyShortcutSendFailed(error), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
       }
     }
 
@@ -639,30 +703,40 @@ namespace OmenSuperHub {
         return;
       }
 
+      float dpi = StudioUi.Dpi();
       Form form = null;
-      form = CreateOmenKeyDialog(Strings.OmenKeySetShortcut, 440, 210, true, () => {
+      form = CreateOmenKeyDialog(Strings.OmenKeySetShortcut, 440, 196, true, () => {
         if (ReferenceEquals(omenKeyShortcutForm, form)) omenKeyShortcutForm = null;
       });
       omenKeyShortcutForm = form;
 
-      var promptLabel = new Label { Left = 12, Top = 12, Width = form.ClientSize.Width - 24, Height = 36, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, Text = Strings.OmenKeyShortcutCapturePrompt };
-      var shortcutBox = new TextBox { Left = 12, Top = promptLabel.Bottom + 8, Width = form.ClientSize.Width - 24, Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right, ReadOnly = true, TabStop = false, Text = FormatOmenKeyShortcut(omenKeyShortcut) };
-      var okButton = CreateDialogButton(Strings.OK, form.ClientSize.Width - 304, form.ClientSize.Height - 44, enabled: !string.IsNullOrWhiteSpace(omenKeyShortcut));
-      var clearButton = CreateDialogButton(Strings.Clear, form.ClientSize.Width - 204, form.ClientSize.Height - 44);
-      var cancelButton = CreateDialogButton(Strings.Cancel, form.ClientSize.Width - 104, form.ClientSize.Height - 44, result: DialogResult.Cancel);
-      cancelButton.Click += (s, e) => form.Close();
-
       string capturedShortcut = omenKeyShortcut;
+      form.Paint += (s, e) => {
+        var g = e.Graphics;
+        StudioUi.Begin(g, dpi);
+        StudioUi.Label(g, Strings.OmenKeyShortcutCapturePrompt, 20, 16, 400, 26, StudioUi.FontBody, StudioUi.Ink);
+        StudioUi.Box(g, 20, 54, 400, 44, StudioUi.ControlRadius, StudioUi.Card, StudioUi.CardStroke);
+        string shown = string.IsNullOrWhiteSpace(capturedShortcut) ? "请直接按下组合键…" : FormatOmenKeyShortcut(capturedShortcut);
+        StudioUi.Label(g, shown, 20, 54, 400, 44, 15, string.IsNullOrWhiteSpace(capturedShortcut) ? StudioUi.Soft : StudioUi.Mint, true, System.Drawing.StringAlignment.Center, "Segoe UI");
+        using (var fb = new System.Drawing.SolidBrush(StudioUi.SurfaceAlt)) g.FillRectangle(fb, 0, 132, 440, 64);
+        using (var pen = new System.Drawing.Pen(StudioUi.Divider, StudioUi.Hair(g))) g.DrawLine(pen, 0, 132, 440, 132);
+      };
+
+      var okButton = CreateStudioDlgButton(dpi, Strings.OK, 156, 148, 86, StudioUi.BtnHeight, primary: true, enabled: !string.IsNullOrWhiteSpace(omenKeyShortcut));
+      var clearButton = CreateStudioDlgButton(dpi, Strings.Clear, 250, 148, 82, StudioUi.BtnHeight);
+      var cancelButton = CreateStudioDlgButton(dpi, Strings.Cancel, 340, 148, 80, StudioUi.BtnHeight, result: DialogResult.Cancel, click: () => form.Close());
+
       form.KeyDown += (s, e) => {
         if (IsModifierKey(e.KeyCode)) { e.SuppressKeyPress = true; return; }
         capturedShortcut = BuildOmenKeyShortcut(e.KeyCode, e.Modifiers, IsWinKeyDown());
-        shortcutBox.Text = FormatOmenKeyShortcut(capturedShortcut);
         okButton.Enabled = !string.IsNullOrWhiteSpace(capturedShortcut);
+        okButton.Invalidate();
+        form.Invalidate();
         e.SuppressKeyPress = true;
       };
       okButton.Click += (s, e) => {
         if (string.IsNullOrWhiteSpace(capturedShortcut)) {
-          MessageBox.Show(form, Strings.OmenKeyShortcutNotSet, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          StudioDialog.Show(form, Strings.OmenKeyShortcutNotSet, Strings.Hint, MessageBoxButtons.OK, MessageBoxIcon.Warning);
           return;
         }
         omenKeyShortcut = capturedShortcut;
@@ -672,9 +746,9 @@ namespace OmenSuperHub {
         NotifyControlStateChanged();
         form.Close();
       };
-      clearButton.Click += (s, e) => { capturedShortcut = ""; shortcutBox.Text = ""; okButton.Enabled = false; };
+      clearButton.Click += (s, e) => { capturedShortcut = ""; okButton.Enabled = false; okButton.Invalidate(); form.Invalidate(); };
 
-      form.Controls.AddRange(new Control[] { promptLabel, shortcutBox, okButton, clearButton, cancelButton });
+      form.Controls.AddRange(new Control[] { okButton, clearButton, cancelButton });
       form.CancelButton = cancelButton;
       form.AcceptButton = okButton;
       ActivateForm(form);
@@ -753,28 +827,130 @@ namespace OmenSuperHub {
       if (!keys.Contains(value)) keys.Add(value);
     }
 
+    static readonly object pipeLifecycleLock = new object();
+    static string OmenKeyPipeName = "OmenSuperHubPipe";
     static CancellationTokenSource _pipeCts;
-    static void getOmenKeyTask() {
-      _pipeCts = new CancellationTokenSource();
-      var token = _pipeCts.Token;
-      System.Threading.Tasks.Task.Run(() => {
-        while (!token.IsCancellationRequested) {
+    static NamedPipeServerStream _activePipeServer;
+    static System.Threading.Tasks.Task _pipeTask;
+    static int _pipeGen;
+
+    static void StartOmenKeyPipe() {
+      lock (pipeLifecycleLock) {
+        if (monitorClosing || _pipeCts != null) return;
+        int gen = Interlocked.Increment(ref _pipeGen);
+        var prevTask = _pipeTask;
+        var cts = new CancellationTokenSource();
+        _pipeCts = cts;
+        _pipeTask = System.Threading.Tasks.Task.Run(() => RunOmenKeyPipeLoopAsync(cts, gen, prevTask));
+      }
+    }
+
+    static void StopOmenKeyPipe() {
+      CancellationTokenSource cts;
+      NamedPipeServerStream activeServer;
+      lock (pipeLifecycleLock) {
+        Interlocked.Increment(ref _pipeGen);
+        cts = _pipeCts;
+        _pipeCts = null;
+        activeServer = _activePipeServer;
+        _activePipeServer = null;
+      }
+      Interlocked.Exchange(ref omenKeyPendingToken, 0);
+      if (cts != null) {
+        try { cts.Cancel(); } catch { }
+      }
+      if (activeServer != null) {
+        try { activeServer.Dispose(); } catch { }
+      }
+    }
+
+    static async System.Threading.Tasks.Task<string> ReadPipeMessageBoundedAsync(NamedPipeServerStream pipe, CancellationToken token) {
+      const int maxBytes = 256;
+      const int readTimeoutMs = 2000;
+      byte[] buf = new byte[maxBytes];
+      int total = 0;
+      using (var timeoutCts = CancellationTokenSource.CreateLinkedTokenSource(token)) {
+        timeoutCts.CancelAfter(readTimeoutMs);
+        // .NET Framework 4.8 PipeStream does not override Stream.ReadAsync, so CancellationToken alone
+        // cannot abort an in-flight read; actively dispose the pipe when timeout/cancel fires.
+        using (timeoutCts.Token.Register(() => { try { pipe.Dispose(); } catch { } })) {
           try {
-            using (var pipeServer = new NamedPipeServerStream("OmenSuperHubPipe", PipeDirection.In)) {
-              pipeServer.WaitForConnection();
-              using (var reader = new StreamReader(pipeServer)) {
-                string message = reader.ReadToEnd();
-                if (message.Contains("OmenKeyTriggered") && !omenKeyTriggered)
-                  omenKeyTriggered = true;
-              }
+            while (total < maxBytes) {
+              int read = await pipe.ReadAsync(buf, total, maxBytes - total, timeoutCts.Token).ConfigureAwait(false);
+              if (read <= 0) break;
+              total += read;
+              string partial = System.Text.Encoding.UTF8.GetString(buf, 0, total);
+              if (partial.IndexOf("OmenKeyTriggered", StringComparison.Ordinal) >= 0) return partial;
             }
-          } catch (Exception) when (token.IsCancellationRequested) {
-            break;
-          } catch (Exception ex) {
-            Logger.Error("Pipe error: " + ex.Message);
+          } catch (Exception ex) when ((ex is ObjectDisposedException || ex is IOException || ex is OperationCanceledException)
+              && timeoutCts.IsCancellationRequested && !token.IsCancellationRequested) {
+            return "";
           }
         }
-      }, token);
+      }
+      return total > 0 ? System.Text.Encoding.UTF8.GetString(buf, 0, total) : "";
+    }
+
+    static async System.Threading.Tasks.Task RunOmenKeyPipeLoopAsync(CancellationTokenSource cts, int gen, System.Threading.Tasks.Task prevTask) {
+      var token = cts.Token;
+      try {
+        if (prevTask != null) {
+          try { await System.Threading.Tasks.Task.WhenAny(prevTask, System.Threading.Tasks.Task.Delay(1500, token)).ConfigureAwait(false); }
+          catch { }
+        }
+        while (!token.IsCancellationRequested && !monitorClosing && gen == Volatile.Read(ref _pipeGen)) {
+          NamedPipeServerStream pipeServer = null;
+          try {
+            pipeServer = new NamedPipeServerStream(OmenKeyPipeName, PipeDirection.In, 1, PipeTransmissionMode.Byte, PipeOptions.Asynchronous);
+            lock (pipeLifecycleLock) {
+              if (token.IsCancellationRequested || gen != Volatile.Read(ref _pipeGen)) {
+                pipeServer.Dispose();
+                pipeServer = null;
+                break;
+              }
+              _activePipeServer = pipeServer;
+            }
+            await pipeServer.WaitForConnectionAsync(token).ConfigureAwait(false);
+            int capturedActionVer = Volatile.Read(ref omenKeyActionVersion);
+            string message = await ReadPipeMessageBoundedAsync(pipeServer, token).ConfigureAwait(false);
+            if (!token.IsCancellationRequested && !monitorClosing && gen == Volatile.Read(ref _pipeGen)
+                && message != null && message.Contains("OmenKeyTriggered")) {
+              long triggerToken = Interlocked.Increment(ref omenKeyTokenSeq);
+              if (Interlocked.CompareExchange(ref omenKeyPendingToken, triggerToken, 0) == 0) {
+                var ctx = uiContext;
+                if (ctx != null) {
+                  ctx.Post(_ => {
+                    if (gen != Volatile.Read(ref _pipeGen) || monitorClosing) {
+                      Interlocked.CompareExchange(ref omenKeyPendingToken, 0, triggerToken);
+                      return;
+                    }
+                    HandleOmenKeyAction(triggerToken, capturedActionVer);
+                  }, null);
+                } else {
+                  Interlocked.CompareExchange(ref omenKeyPendingToken, 0, triggerToken);
+                }
+              }
+            }
+          } catch (OperationCanceledException) {
+            if (token.IsCancellationRequested || monitorClosing || gen != Volatile.Read(ref _pipeGen)) break;
+          } catch (ObjectDisposedException) when (token.IsCancellationRequested || gen != Volatile.Read(ref _pipeGen)) {
+            break;
+          } catch (Exception ex) {
+            if (token.IsCancellationRequested || monitorClosing || gen != Volatile.Read(ref _pipeGen)) break;
+            Logger.Error("Pipe error: " + ex.Message);
+            try { await System.Threading.Tasks.Task.Delay(500, token).ConfigureAwait(false); } catch { break; }
+          } finally {
+            lock (pipeLifecycleLock) {
+              if (ReferenceEquals(_activePipeServer, pipeServer)) _activePipeServer = null;
+            }
+            if (pipeServer != null) {
+              try { pipeServer.Dispose(); } catch { }
+            }
+          }
+        }
+      } finally {
+        try { cts.Dispose(); } catch { }
+      }
     }
   }
 }

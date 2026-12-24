@@ -248,7 +248,10 @@ namespace OmenSuperHub {
     readonly float dpi;
     readonly Canvas inner;
     readonly StudioSmoothScroller scroller;
-    readonly StudioToggle monCpu, monGpu, monFan, pauseOutput, noticeToggle, autoStartToggle;
+    readonly StudioToggle monCpu, monGpu, monFan, pauseOutput, noticeToggle, autoStartToggle, trayScrollToggle, powerAutoToggle;
+    readonly StudioChoice powerAcChoice, powerBatChoice;
+    readonly StudioSegmented powerDelaySeg;
+    readonly int[] powerDelayValues = { 0, 3, 5, 10 };
     readonly StudioButton[] metricChips = new StudioButton[6];
     readonly string[] metricKeys = {
       "ShowCPUTemp", "ShowCPUPower", "ShowCPUFrequency",
@@ -281,8 +284,9 @@ namespace OmenSuperHub {
     bool devInfoLoading, sensorsExpanded, sensorsLoading, gpuAppsExpanded, gpuAppsLoading;
     float sensorAnimH = 56f, appsAnimH = 56f;
     const int YCard2 = 564;
-    const int YDevInfo = 858;
-    int ySensors = 1050, yGpuApps = 1122, yData = 1194, totalHeight = 1322;
+    const int YCardPower = 912;
+    const int YDevInfo = 1152;
+    int ySensors = 1344, yGpuApps = 1416, yData = 1488, totalHeight = 1616;
     int lastAppHoverIdx = -1;
     bool syncing;
 
@@ -361,9 +365,9 @@ namespace OmenSuperHub {
       });
       pauseOutput.AccessibleName = "暂停历史与壁纸写入";
 
-      // Card 2: App Preferences (y=YCard2=564, h=278): Appearance, Preset Notice, AutoStart, Tray Icon
+      // Card 2: App Preferences (y=YCard2=564, h=332): Appearance, Preset Notice, Tray Scroll, AutoStart, Tray Icon
       themeSeg = new StudioSegmented(dpi, new[] { "跟随系统", "浅色", "深色" }) { BackColor = Card };
-      themeSeg.SetBounds(Px(512), Px(YCard2 + 63), Px(270), Px(BtnHeight));
+      themeSeg.SetBounds(Px(494), Px(YCard2 + 63), Px(288), Px(BtnHeight));
       themeSeg.SelectionChanged += i => {
         if (syncing) return;
         string mode = i == 1 ? "light" : i == 2 ? "dark" : "system";
@@ -377,20 +381,48 @@ namespace OmenSuperHub {
       });
       noticeToggle.AccessibleName = "预设切换提示";
 
-      autoStartToggle = Toggle("", 738, YCard2 + 172, 44, () => {
+      trayScrollToggle = Toggle("", 738, YCard2 + 172, 44, () => {
+        if (syncing || actions == null) return;
+        Apply(actions.SetTrayScrollSwitch(trayScrollToggle.Checked),
+          trayScrollToggle.Checked ? "已启用托盘滚轮切档" : "已关闭托盘滚轮切档并卸载全局鼠标钩子");
+      });
+      trayScrollToggle.AccessibleName = "托盘滚轮切换预设";
+
+      autoStartToggle = Toggle("", 738, YCard2 + 226, 44, () => {
         if (syncing || actions == null) return;
         Apply(actions.SetAutoStart(autoStartToggle.Checked), autoStartToggle.Checked ? "已开启开机自启" : "已关闭开机自启");
       });
       autoStartToggle.AccessibleName = "开机自动启动 OSH";
 
       iconSeg = new StudioSegmented(dpi, new[] { "原版图标", "自定义", "动态温度" }) { BackColor = Card };
-      iconSeg.SetBounds(Px(482), Px(YCard2 + 225), Px(300), Px(BtnHeight));
+      iconSeg.SetBounds(Px(494), Px(YCard2 + 279), Px(288), Px(BtnHeight));
       iconSeg.SelectionChanged += i => {
         if (syncing || actions == null) return;
         string mode = i == 1 ? "custom" : i == 2 ? "dynamic" : "original";
         Apply(actions.SetCustomIcon(mode), "已更新系统托盘图标样式");
       };
       inner.Controls.Add(iconSeg);
+
+      // Card 2.5: Power Automation (y=YCardPower=912, h=224)
+      powerAutoToggle = Toggle("", 738, YCardPower + 63, 44, CommitPowerAuto);
+      powerAutoToggle.AccessibleName = "插拔电源自动切换预设";
+
+      powerAcChoice = new StudioChoice(dpi, CurveLibrary.Slots) { BackColor = Card };
+      powerAcChoice.SetBounds(Px(124), Px(YCardPower + 118), Px(236), Px(BtnHeight));
+      powerAcChoice.Display = k => snap?.PresetNames != null && snap.PresetNames.TryGetValue(k, out var n) ? n : k;
+      powerAcChoice.SelectedIndexChanged += (s, e) => CommitPowerAuto();
+      inner.Controls.Add(powerAcChoice);
+
+      powerBatChoice = new StudioChoice(dpi, CurveLibrary.Slots) { BackColor = Card };
+      powerBatChoice.SetBounds(Px(502), Px(YCardPower + 118), Px(280), Px(BtnHeight));
+      powerBatChoice.Display = k => snap?.PresetNames != null && snap.PresetNames.TryGetValue(k, out var n) ? n : k;
+      powerBatChoice.SelectedIndexChanged += (s, e) => CommitPowerAuto();
+      inner.Controls.Add(powerBatChoice);
+
+      powerDelaySeg = new StudioSegmented(dpi, new[] { "立即", "3 秒", "5 秒", "10 秒" }) { BackColor = Card };
+      powerDelaySeg.SetBounds(Px(518), Px(YCardPower + 172), Px(264), Px(BtnHeight));
+      powerDelaySeg.SelectionChanged += i => CommitPowerAuto();
+      inner.Controls.Add(powerDelaySeg);
 
       // Card 3: Device Info (y=YDevInfo, h=176)
       refreshInfoBtn = Btn("刷新信息", null, 690, YDevInfo + 14, 92, CompactBtnH, () => RefreshDeviceInfoAsync(true), Card);
@@ -850,9 +882,20 @@ namespace OmenSuperHub {
         int themeIdx = ThemeMode == "light" ? 1 : ThemeMode == "dark" ? 2 : 0;
         themeSeg.SetIndexSilent(themeIdx);
         noticeToggle.SetCheckedSilent(next.Notices);
+        trayScrollToggle.SetCheckedSilent(next.TrayScrollSwitch);
         autoStartToggle.SetCheckedSilent(next.AutoStart);
         int iconIdx = next.CustomIcon == "custom" ? 1 : next.CustomIcon == "dynamic" ? 2 : 0;
         iconSeg.SetIndexSilent(iconIdx);
+
+        powerAutoToggle.SetCheckedSilent(next.PowerAutoSwitch);
+        Func<string, string> dispName = k => next.PresetNames != null && next.PresetNames.TryGetValue(k, out var n) ? n : k;
+        powerAcChoice.Display = dispName;
+        powerAcChoice.SetItemSilent(next.PowerAcPreset);
+        powerBatChoice.Display = dispName;
+        powerBatChoice.SetItemSilent(next.PowerBatteryPreset);
+        int dIdx = Array.IndexOf(powerDelayValues, next.PowerSwitchDelaySec);
+        powerDelaySeg.SetIndexSilent(dIdx >= 0 ? dIdx : 1);
+        powerAcChoice.Enabled = powerBatChoice.Enabled = powerDelaySeg.Enabled = next.PowerAutoSwitch;
       } finally {
         syncing = false;
       }
@@ -891,6 +934,18 @@ namespace OmenSuperHub {
       base.OnMouseWheel(e);
     }
 
+    void CommitPowerAuto() {
+      if (syncing || actions == null) return;
+      bool on = powerAutoToggle.Checked;
+      string acKey = powerAcChoice.SelectedItem as string ?? "PresetCustom3";
+      string batKey = powerBatChoice.SelectedItem as string ?? "PresetCustom4";
+      int delaySec = powerDelaySeg.SelectedIndex >= 0 && powerDelaySeg.SelectedIndex < powerDelayValues.Length
+        ? powerDelayValues[powerDelaySeg.SelectedIndex] : 3;
+      powerAcChoice.Enabled = powerBatChoice.Enabled = powerDelaySeg.Enabled = on;
+      Apply(actions.SetPowerAutoSwitch(on, acKey, batKey, delaySec),
+        on ? "电源自动切换预设已更新" : "已关闭插拔电源自动切换预设");
+    }
+
     void ToggleSource(bool isCpu) {
       if (syncing || actions == null) return;
       var res = isCpu ? actions.SetMonitorCpu(monCpu.Checked) : actions.SetMonitorGpu(monGpu.Checked);
@@ -922,17 +977,30 @@ namespace OmenSuperHub {
       Label(g, "托盘悬停显示项", 36, 313, 240, 22, FontBody, Ink);
       Label(g, "自定义预设独立保存", 520, 313, 262, 22, FontCaption, Soft, false, StringAlignment.Far);
       using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, 382, 782, 382);
-      SettingsRow(g, 36, 382, 746, "传感器刷新频率", "高刷响应更快，标准模式更省电", 232, true, 52);
-      SettingsRow(g, 36, 434, 746, "温度读数模式", "平滑温度可减少风扇频繁起降", 232, true, 52);
+      SettingsRow(g, 36, 382, 746, "传感器刷新频率", "0.25s 加快传感器与温控采样，界面仍以 1s 刷新", 232, true, 52);
+      SettingsRow(g, 36, 434, 746, "温度读数模式", "仅影响温度显示，风扇响应速度请在「风扇与散热」调整", 232, true, 52);
       SettingsRow(g, 36, 486, 746, "暂停历史与壁纸写入", "仅本次运行有效，重启自动恢复", 60, false, 52);
 
-      // Card 2: App Preferences (16, YCard2=564, 786, 278) — unified SettingsRow layout
-      FluentCard(g, 16, YCard2, SubPageCardW, 278, CardRadius);
+      // Card 2: App Preferences (16, YCard2=564, 786, 332) — unified SettingsRow layout
+      FluentCard(g, 16, YCard2, SubPageCardW, 332, CardRadius);
       Label(g, "应用偏好", 36, YCard2 + 16, 200, 28, FontCardTitle, Ink, true);
-      SettingsRow(g, 36, YCard2 + 52, 746, "外观主题", "深色、浅色或自动跟随 Windows 11 主题", 282, true, 54);
+      SettingsRow(g, 36, YCard2 + 52, 746, "外观主题", "深色、浅色或自动跟随 Windows 11 主题", 302, true, 54);
       SettingsRow(g, 36, YCard2 + 106, 746, "预设切换提示", "切换预设时在屏幕边缘显示轻量提示", 60, true, 54);
-      SettingsRow(g, 36, YCard2 + 160, 746, "开机自动启动 OSH", "登录 Windows 时静默启动并驻留托盘", 60, true, 54);
-      SettingsRow(g, 36, YCard2 + 214, 746, "系统托盘图标", "动态温度图标将直接显示实时温度数字", 312, false, 54);
+      SettingsRow(g, 36, YCard2 + 160, 746, "托盘滚轮切换预设", "在托盘图标上滚动切档；关闭后卸载全局鼠标钩子", 60, true, 54);
+      SettingsRow(g, 36, YCard2 + 214, 746, "开机自动启动 OSH", "登录 Windows 时静默启动并驻留托盘", 60, true, 54);
+      SettingsRow(g, 36, YCard2 + 268, 746, "系统托盘图标", "动态温度图标将直接显示实时温度数字", 302, false, 54);
+
+      // Card 2.5: Power Automation (16, YCardPower=912, 786, 224)
+      FluentCard(g, 16, YCardPower, SubPageCardW, 224, CardRadius);
+      Label(g, "电源自动化", 36, YCardPower + 16, 200, 28, FontCardTitle, Ink, true);
+      string pwrTag = snap?.IsPowerOnline == false ? "当前：使用电池" : "当前：已接通电源";
+      float pwrW = BadgeWidth(g, pwrTag, 160);
+      Badge(g, pwrTag, 782 - pwrW, YCardPower + 19, snap?.IsPowerOnline == false ? Warn : (Color?)null, snap?.IsPowerOnline == false ? Warn : (Color?)null, 160);
+      SettingsRow(g, 36, YCardPower + 52, 746, "插拔电源自动切换预设", "手动切档后保持至下次电源状态变化", 60, true, 54);
+      Label(g, "接通电源时", 36, YCardPower + 118, 84, 34, FontBody, powerAutoToggle.Checked ? Ink : TextDisabled);
+      Label(g, "使用电池时", 414, YCardPower + 118, 84, 34, FontBody, powerAutoToggle.Checked ? Ink : TextDisabled);
+      using (var p = new Pen(Divider, Hair(g))) g.DrawLine(p, 36, YCardPower + 160, 782, YCardPower + 160);
+      SettingsRow(g, 36, YCardPower + 160, 746, "切换延迟", "避免接口瞬时晃动反复触发切换", 272, false, 54);
 
       // Card 3: Device Info (16, YDevInfo, 786, 176)
       FluentCard(g, 16, YDevInfo, SubPageCardW, 176, CardRadius);

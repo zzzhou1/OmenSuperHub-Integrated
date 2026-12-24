@@ -335,7 +335,7 @@ namespace OmenSuperHub {
       }
     }
 
-    public static ProcessResult ExecuteCommand(string command) {
+    public static ProcessResult ExecuteCommand(string command, int timeoutMs = 10000) {
       var processStartInfo = new ProcessStartInfo {
         FileName = "cmd.exe",
         Arguments = $"/c {command}",
@@ -348,14 +348,22 @@ namespace OmenSuperHub {
 
       using (var process = new Process { StartInfo = processStartInfo }) {
         process.Start();
-        string output = process.StandardOutput.ReadToEnd();
-        string error = process.StandardError.ReadToEnd();
-        process.WaitForExit();
+        var outTask = process.StandardOutput.ReadToEndAsync();
+        var errTask = process.StandardError.ReadToEndAsync();
+        if (!process.WaitForExit(timeoutMs)) {
+          try { if (!process.HasExited) process.Kill(); } catch { }
+          return new ProcessResult {
+            ExitCode = -1,
+            Output = "",
+            Error = "Command timed out"
+          };
+        }
+        try { System.Threading.Tasks.Task.WaitAll(new System.Threading.Tasks.Task[] { outTask, errTask }, 1000); } catch { }
 
         return new ProcessResult {
           ExitCode = process.ExitCode,
-          Output = output,
-          Error = error
+          Output = outTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? outTask.Result : "",
+          Error = errTask.Status == System.Threading.Tasks.TaskStatus.RanToCompletion ? errTask.Result : ""
         };
       }
     }

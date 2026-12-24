@@ -277,18 +277,29 @@ namespace OmenSuperHub {
 
     static void RestorePowerConfig() {
       SetUnleashMode();
-      int switchVer = Volatile.Read(ref presetSwitchVersion);
+      int cpuVer = Volatile.Read(ref cpuWriteVersion);
+      int gpuVer = Volatile.Read(ref gpuWriteVersion);
+      int tppVer = Volatile.Read(ref tppWriteVersion);
       int capturedEpoch = Volatile.Read(ref powerEpoch);
+      string cpuSnapshot = cpuPower;
       string tppSnapshot = tppPower;
+      bool tgpSnapshot = tgpPower == "on";
+      bool ppabSnapshot = ppabPower == "on";
+      int dStateSnapshot = dState == "normal" ? 1 : 2;
       System.Threading.Tasks.Task.Delay(1000).ContinueWith(_ => {
-        if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch)) return;
-        RestoreCPUPower();
-        SetGpuPowerState(tgpPower == "on", ppabPower == "on", dState == "normal" ? 1 : 2);
         lock (tppWriteLock) {
-          if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch) || switchVer != Volatile.Read(ref presetSwitchVersion)) return;
-          if (tppSnapshot == "max") SetConcurrentTdp(254);
-          else if (TryParseSuffixedInt(tppSnapshot, " W", 20, 254, out int value))
-            SetConcurrentTdp((byte)value);
+          if (monitorClosing || monitorSleeping || !powerOnline || capturedEpoch != Volatile.Read(ref powerEpoch)) return;
+          if (cpuVer == Volatile.Read(ref cpuWriteVersion) && isCPUPowerControlSupported && TryParseSuffixedInt(cpuSnapshot, " W", 10, 254, out int cpuW))
+            SetCpuPowerLimit((byte)cpuW);
+          if (monitorClosing || monitorSleeping || !powerOnline || capturedEpoch != Volatile.Read(ref powerEpoch)) return;
+          if (gpuVer == Volatile.Read(ref gpuWriteVersion))
+            SetGpuPowerState(tgpSnapshot, ppabSnapshot, dStateSnapshot);
+          if (monitorClosing || monitorSleeping || !powerOnline || capturedEpoch != Volatile.Read(ref powerEpoch)) return;
+          if (tppVer == Volatile.Read(ref tppWriteVersion)) {
+            if (tppSnapshot == "max") SetConcurrentTdp(254);
+            else if (TryParseSuffixedInt(tppSnapshot, " W", 20, 254, out int value))
+              SetConcurrentTdp((byte)value);
+          }
         }
       });
     }
@@ -296,23 +307,29 @@ namespace OmenSuperHub {
     static void RestoreFanControl() {
       if (fanControl == "auto") {
         lock (fanCommandLock) {
+          ClearCommandedFanLevel();
           SetMaxFanSpeedOff();
           fanControlTimer.Change(0, 1000);
         }
         UpdateCheckedState("fanControlGroup", Strings.FanAuto);
       } else if (fanControl.Contains("max")) {
         lock (fanCommandLock) {
+          ClearCommandedFanLevel();
           SetMaxFanSpeedOn();
           fanControlTimer.Change(Timeout.Infinite, Timeout.Infinite);
         }
         UpdateCheckedState("fanControlGroup", Strings.FanMax);
       } else if (TryParseSuffixedInt(fanControl, " RPM", 0, 12000, out int rpmValue)) {
+        int lvl = rpmValue / 100;
         lock (fanCommandLock) {
           SetMaxFanSpeedOff();
           fanControlTimer.Change(Timeout.Infinite, Timeout.Infinite);
-          SetFanLevel(rpmValue / 100, rpmValue / 100, Is3FanNb);
+          if (TrySetFanLevel(lvl, lvl, Is3FanNb))
+            RecordCommandedFanLevel(lvl, lvl);
+          else
+            ClearCommandedFanLevel();
         }
-        SyncTraySlider(fanTrackBar, fanValueLabel, rpmValue / 100, v => $"{v * 100} RPM");
+        SyncTraySlider(fanTrackBar, fanValueLabel, lvl, v => $"{v * 100} RPM");
         UpdateCheckedState("fanControlGroup", Strings.SetFanSpeedSlider);
       }
     }
@@ -430,123 +447,163 @@ namespace OmenSuperHub {
       return points;
     }
 
-    static void LoadDefaultFanConfig(string filePath) {
+    static void LoadDefaultFanConfig(string filePath, bool saveToDisk = true) {
       // 只有包含 "silent" 的路径才使用静音模板，否则使用冷静模板（cool / custom 等）
       bool useSilentDefaults = filePath.IndexOf("silent", StringComparison.OrdinalIgnoreCase) >= 0;
       FanCurveProfile profile = CreateDefaultFanCurveProfile(useSilentDefaults);
-      profile.Save(filePath);
-      LoadFanConfigFromLists(
-          profile.CpuPoints.Select(point => point.Temperature).ToList(),
-          profile.CpuPoints.Select(point => point.FanSpeed).ToList(),
-          profile.GpuPoints.Select(point => point.Temperature).ToList(),
-          profile.GpuPoints.Select(point => point.FanSpeed).ToList());
+      if (saveToDisk) {
+        try { profile.Save(filePath); }
+        catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+          Logger.Error($"Failed to write default curve {filePath}: {ex.Message}");
+        }
+      }
+      LoadFanConfigFromProfile(profile);
+    }
+
+    static string FormatProfileLines(FanCurveProfile profile) {
+      return string.Join(Environment.NewLine, new[] {
+        "Fan_Table_CPU_Temperature_List=" + string.Join(",", profile.CpuPoints.Select(p => p.Temperature)),
+        "Fan_Table_CPU_Fan_Speed_List=" + string.Join(",", profile.CpuPoints.Select(p => p.FanSpeed)),
+        "Fan_Table_GPU_Temperature_List=" + string.Join(",", profile.GpuPoints.Select(p => p.Temperature)),
+        "Fan_Table_GPU_Fan_Speed_List=" + string.Join(",", profile.GpuPoints.Select(p => p.FanSpeed))
+      }) + Environment.NewLine;
+    }
+
+    static bool TryAtomicMigrateLegacyCurve(string absoluteFilePath, FanCurveProfile profile) {
+      try {
+        MonitorStorage.WriteTextAtomic(absoluteFilePath, FormatProfileLines(profile));
+        return true;
+      } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+        Logger.Error($"Legacy curve atomic migration skipped ({absoluteFilePath}): {ex.Message}");
+        return false;
+      }
+    }
+
+    static volatile string originalCurveWarning;
+
+    static bool TryParseOriginalCurveLines(
+        string[] allLines,
+        out FanCurveProfile profile,
+        out bool isNewFormat, out string error) {
+      profile = null;
+      isNewFormat = false;
+      error = null;
+      if (allLines == null || allLines.Length == 0) {
+        error = "曲线文件为空。";
+        return false;
+      }
+      try {
+        var candidate = FanCurveProfile.ParseLines(allLines, out isNewFormat);
+        FanCurveProfile.ValidateSafeCurve(candidate);
+        profile = candidate;
+        return true;
+      } catch (Exception ex) when (
+          ex is InvalidDataException || ex is FormatException || ex is OverflowException || ex is ArgumentException) {
+        error = ex.Message;
+        return false;
+      }
+    }
+
+    // Pure read-only validation for existing files (never mutates existing disk files; only initializes missing files).
+    static bool TryReadValidatedOriginalCurve(string fileName, out FanCurveProfile profile, out bool needsLegacyMigration, out string error) {
+      profile = null;
+      needsLegacyMigration = false;
+      error = null;
+      string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
+      string absoluteFilePath = Path.Combine(baseDirectory, fileName);
+      bool isCustom = string.Equals(fileName, "custom.txt", StringComparison.OrdinalIgnoreCase);
+      bool isSilent = fileName.IndexOf("silent", StringComparison.OrdinalIgnoreCase) >= 0;
+
+      try {
+        if (!File.Exists(absoluteFilePath)) {
+          if (isCustom) {
+            string coolFilePath = Path.Combine(baseDirectory, "cool.txt");
+            if (!File.Exists(coolFilePath)) {
+              var def = CreateDefaultFanCurveProfile(false);
+              string formatted = FormatProfileLines(def);
+              MonitorStorage.WriteTextAtomic(coolFilePath, formatted);
+              MonitorStorage.WriteTextAtomic(absoluteFilePath, formatted);
+              profile = def;
+              return true;
+            }
+            string[] coolLines = File.ReadAllLines(coolFilePath);
+            if (coolLines.Length == 0) {
+              error = $"无法从 cool.txt 初始化 {fileName}：cool.txt 内容为空。";
+              return false;
+            }
+            if (!TryParseOriginalCurveLines(coolLines, out FanCurveProfile coolProfile, out bool coolIsNew, out string coolErr)) {
+              error = $"无法从 cool.txt 初始化 {fileName}：{coolErr}";
+              return false;
+            }
+            File.Copy(coolFilePath, absoluteFilePath);
+            needsLegacyMigration = !coolIsNew;
+            profile = coolProfile;
+            return true;
+          } else {
+            var def = CreateDefaultFanCurveProfile(isSilent);
+            MonitorStorage.WriteTextAtomic(absoluteFilePath, FormatProfileLines(def));
+            profile = def;
+            return true;
+          }
+        }
+
+        string[] allLines = File.ReadAllLines(absoluteFilePath);
+        if (allLines.Length == 0) {
+          error = $"曲线文件 {fileName} 内容为空，已保留原文件未切换。";
+          return false;
+        }
+
+        if (!TryParseOriginalCurveLines(allLines, out FanCurveProfile candidate, out bool isNewFormat, out string parseErr)) {
+          error = $"曲线文件 {fileName}：{parseErr}";
+          return false;
+        }
+
+        needsLegacyMigration = !isNewFormat;
+        profile = candidate;
+        return true;
+      } catch (Exception ex) when (
+          ex is IOException || ex is UnauthorizedAccessException ||
+          ex is InvalidDataException || ex is FormatException || ex is OverflowException) {
+        error = $"无法读取曲线文件 {fileName}：{ex.Message}";
+        return false;
+      }
     }
 
     static void LoadFanConfig(string filePath) {
       string absoluteFilePath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, filePath);
+      string shortName = Path.GetFileName(filePath);
       if (!File.Exists(absoluteFilePath)) {
-        //Logger.Info($"{absoluteFilePath} not found.");
-        LoadDefaultFanConfig(absoluteFilePath);
+        originalCurveWarning = null;
+        LoadDefaultFanConfig(absoluteFilePath, saveToDisk: true);
         return;
       }
 
-      string[] allLines = File.ReadAllLines(absoluteFilePath);
+      string[] allLines;
+      try {
+        allLines = File.ReadAllLines(absoluteFilePath);
+      } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException) {
+        Logger.Error($"{absoluteFilePath} read error ({ex.Message}), using in-memory safe default without overwriting.");
+        originalCurveWarning = $"{shortName} 读取失败，已回退内置安全默认曲线（{ex.Message}）";
+        LoadDefaultFanConfig(absoluteFilePath, saveToDisk: false);
+        return;
+      }
       if (allLines.Length == 0) {
-        LoadDefaultFanConfig(absoluteFilePath);
+        Logger.Error($"{absoluteFilePath} is empty (0 bytes), using in-memory safe default without overwriting.");
+        originalCurveWarning = $"{shortName} 内容为空，已回退内置安全默认曲线，请修复后重试。";
+        LoadDefaultFanConfig(absoluteFilePath, saveToDisk: false);
         return;
       }
 
-      // 判断文件格式：若第一行包含'='则视为新格式，否则为旧CSV格式
-      bool isNewFormat = allLines[0].Contains('=');
-
-      if (isNewFormat) {
-        var cpuTempList = new List<int>();
-        var cpuSpeedList = new List<int>();
-        var gpuTempList = new List<int>();
-        var gpuSpeedList = new List<int>();
-
-        foreach (string line in allLines) {
-          if (string.IsNullOrWhiteSpace(line)) continue;
-          int eqIdx = line.IndexOf('=');
-          if (eqIdx < 0) continue;
-          string key = line.Substring(0, eqIdx).Trim();
-          string valueStr = line.Substring(eqIdx + 1).Trim();
-          var values = valueStr.Split(new[] { ',' }, StringSplitOptions.RemoveEmptyEntries)
-                               .Select(s => int.Parse(s.Trim()))
-                               .ToList();
-
-          switch (key) {
-            case "Fan_Table_CPU_Temperature_List":
-              cpuTempList = values;
-              break;
-            case "Fan_Table_CPU_Fan_Speed_List":
-              cpuSpeedList = values;
-              break;
-            case "Fan_Table_GPU_Temperature_List":
-              gpuTempList = values;
-              break;
-            case "Fan_Table_GPU_Fan_Speed_List":
-              gpuSpeedList = values;
-              break;
-          }
-        }
-
-        // 校验数据完整性
-        if (cpuTempList.Count == 0 || cpuSpeedList.Count == 0 ||
-            gpuTempList.Count == 0 || gpuSpeedList.Count == 0 ||
-            cpuTempList.Count != cpuSpeedList.Count ||
-            gpuTempList.Count != gpuSpeedList.Count) {
-          Logger.Error($"{absoluteFilePath} invalid new format, regenerating.");
-          LoadDefaultFanConfig(absoluteFilePath);
-          return;
-        }
-
-        LoadFanConfigFromLists(cpuTempList, cpuSpeedList, gpuTempList, gpuSpeedList);
-      } else {
-        // 旧格式：CPU,Fan1,Fan2,GPU,Fan1,Fan2 多行
-        var cpuTempList = new List<int>();
-        var cpuSpeedList = new List<int>();
-        var gpuTempList = new List<int>();
-        var gpuSpeedList = new List<int>();
-
-        try {
-          for (int i = 1; i < allLines.Length; i++) // 跳过标题行
-          {
-            var parts = allLines[i].Split(',');
-            if (parts.Length < 6) continue;
-            int cpuTemp = int.Parse(parts[0].Trim());
-            int cpuFan1 = int.Parse(parts[1].Trim()); // 我们取Fan1作为统一速度
-            int gpuTemp = int.Parse(parts[3].Trim());
-            int gpuFan1 = int.Parse(parts[4].Trim());
-
-            cpuTempList.Add(cpuTemp);
-            cpuSpeedList.Add(cpuFan1);
-            gpuTempList.Add(gpuTemp);
-            gpuSpeedList.Add(gpuFan1);
-          }
-        } catch {
-          Logger.Error($"{absoluteFilePath} parse error, regenerating.");
-          LoadDefaultFanConfig(absoluteFilePath);
-          return;
-        }
-
-        if (cpuTempList.Count == 0 || gpuTempList.Count == 0) {
-          LoadDefaultFanConfig(absoluteFilePath);
-          return;
-        }
-
-        // 将旧格式转换为新格式并覆盖写入
-        var newLines = new List<string>
-        {
-            "Fan_Table_CPU_Temperature_List=" + string.Join(",", cpuTempList),
-            "Fan_Table_CPU_Fan_Speed_List=" + string.Join(",", cpuSpeedList),
-            "Fan_Table_GPU_Temperature_List=" + string.Join(",", gpuTempList),
-            "Fan_Table_GPU_Fan_Speed_List=" + string.Join(",", gpuSpeedList)
-        };
-        File.WriteAllLines(absoluteFilePath, newLines);
-
-        LoadFanConfigFromLists(cpuTempList, cpuSpeedList, gpuTempList, gpuSpeedList);
+      if (!TryParseOriginalCurveLines(allLines, out FanCurveProfile profile, out bool isNewFormat, out string parseErr)) {
+        Logger.Error($"{absoluteFilePath} {parseErr} Using in-memory safe default without overwriting.");
+        originalCurveWarning = $"{shortName} 未通过安全校验（{parseErr}），已回退内置安全默认曲线，请调高转速或修复后保存。";
+        LoadDefaultFanConfig(absoluteFilePath, saveToDisk: false);
+        return;
       }
+
+      originalCurveWarning = null;
+      LoadFanConfigFromProfile(profile);
+      if (!isNewFormat) TryAtomicMigrateLegacyCurve(absoluteFilePath, profile);
     }
 
     static float[] cpuCurveTemps = Array.Empty<float>(), gpuCurveTemps = Array.Empty<float>();
@@ -577,6 +634,7 @@ namespace OmenSuperHub {
 
         SyncCurveArrays(CPUTempFanMap, out cpuCurveTemps, out cpuCurveRpms);
         SyncCurveArrays(GPUTempFanMap, out gpuCurveTemps, out gpuCurveRpms);
+        Interlocked.Increment(ref fanCurveVersion);
       }
     }
 
@@ -594,6 +652,7 @@ namespace OmenSuperHub {
 
         SyncCurveArrays(CPUTempFanMap, out cpuCurveTemps, out cpuCurveRpms);
         SyncCurveArrays(GPUTempFanMap, out gpuCurveTemps, out gpuCurveRpms);
+        Interlocked.Increment(ref fanCurveVersion);
       }
     }
 
@@ -626,9 +685,28 @@ namespace OmenSuperHub {
         resultSpeed = Math.Max(resultSpeed, gpuFanSpeed);
       }
 
-      // 获取不到温度时使用传感器温度备用
-      if (monitorCPU && !monitorGPU && CPUPower == 0 && isAmbientSensorSupported) {
-        resultSpeed = EvalCurveFast(GetFittingTemperature(), CPUTempFanMap, cpuCurveTemps, cpuCurveRpms);
+      // 获取不到可信温度时：先尝试校验合法范围的环境传感器（拒收 WMI 失败 -1 / 断开 1）；
+      // 若仍无可信温度且已启用非休眠温度源持续沉默 >10s（含子进程重启后仍无读数），强制进入保守安全转速兜底。
+      if (resultSpeed < 0) {
+        if (monitorCPU && isAmbientSensorSupported && (!monitorGPU || !gpuTempReady || CPUPower == 0)) {
+          float fit = GetFittingTemperature();
+          if (fit >= 20f && fit <= 125f) {
+            resultSpeed = EvalCurveFast(fit, CPUTempFanMap, cpuCurveTemps, cpuCurveRpms);
+          }
+        }
+        if (resultSpeed < 0) {
+          bool needSafeFloor = monitorCPU || (monitorGPU && rawGpuState != GpuTelemetryState.Sleeping && rawGpuState != GpuTelemetryState.Disabled);
+          if (needSafeFloor) {
+            long sinceMs = Volatile.Read(ref sensorSilenceSinceMs);
+            if (sinceMs == long.MinValue) {
+              long cs = Interlocked.Read(ref childStarted);
+              if (cs > 0) sinceMs = cs;
+            }
+            if (sinceMs != long.MinValue && monitorClock.ElapsedMilliseconds - sinceMs > 10000) {
+              resultSpeed = Math.Max(2800, (platformMaxFanSpeed ?? 5600) / 2);
+            }
+          }
+        }
       }
 
       return resultSpeed;
@@ -691,6 +769,11 @@ namespace OmenSuperHub {
       new ConfigEntry("MaxFrameRate", () => maxFrameRate, preset: true, needsNvidia: true),
       new ConfigEntry("DBVersion", () => DBVersion, needsNvidia: true),
       new ConfigEntry("AutoStart", () => autoStart),
+      new ConfigEntry("TrayScrollSwitch", () => trayScrollSwitch),
+      new ConfigEntry("PowerAutoSwitch", () => powerAutoSwitch),
+      new ConfigEntry("PowerAcPreset", () => powerAcPreset),
+      new ConfigEntry("PowerBatteryPreset", () => powerBatteryPreset),
+      new ConfigEntry("PowerSwitchDelaySec", () => powerSwitchDelaySec),
       new ConfigEntry("AlreadyRead", () => alreadyRead),
       new ConfigEntry("CustomIcon", () => customIcon),
       new ConfigEntry("OmenKey", () => omenKey),
@@ -723,6 +806,109 @@ namespace OmenSuperHub {
     };
 
     static readonly Dictionary<string, ConfigEntry> ConfigMap = ConfigEntries.ToDictionary(e => e.Name, StringComparer.Ordinal);
+
+    static bool TrySaveFanTable(string presetKey, string newFanTable, out string error, string registryRootPath = @"Software\OmenSuperHub") {
+      error = null;
+      bool isCustom = !IsBuiltInPreset(presetKey);
+      string subPath = registryRootPath + @"\" + presetKey;
+      bool subExistedBefore = false;
+      bool subNeedsFullInit = false;
+      bool subMutated = false;
+      Dictionary<string, Tuple<object, RegistryValueKind>> previousSubValues = null;
+      string previousSubFanTable = null;
+      bool hadPreviousSubFanTable = false;
+
+      try {
+        if (isCustom) {
+          using (RegistryKey existing = Registry.CurrentUser.OpenSubKey(subPath, false)) {
+            subExistedBefore = existing != null;
+            if (existing == null) {
+              subNeedsFullInit = true;
+            } else {
+              // SettingsBackup requires every non-empty custom preset subkey to contain both FanTable and CpuPower (P2-11).
+              subNeedsFullInit = existing.GetValue("CpuPower", null) == null;
+              if (subNeedsFullInit) {
+                previousSubValues = new Dictionary<string, Tuple<object, RegistryValueKind>>(StringComparer.Ordinal);
+                foreach (string name in existing.GetValueNames())
+                  previousSubValues[name] = Tuple.Create(
+                    existing.GetValue(name, null, RegistryValueOptions.DoNotExpandEnvironmentNames),
+                    existing.GetValueKind(name));
+              } else {
+                object prevSub = existing.GetValue("FanTable", null);
+                if (prevSub is string ps) { previousSubFanTable = ps; hadPreviousSubFanTable = true; }
+              }
+            }
+          }
+
+          // Write custom preset subkey first so subkey write denial never dirties global FanTable.
+          try {
+            using (RegistryKey sub = Registry.CurrentUser.CreateSubKey(subPath)) {
+              if (sub == null) throw new IOException("无法打开预设注册表子键。");
+              subMutated = true;
+              if (subNeedsFullInit) WritePresetFieldsToKey(sub, newFanTable);
+              else sub.SetValue("FanTable", newFanTable);
+            }
+          } catch (Exception subEx) {
+            string rbErr = subMutated
+              ? TryRollbackPresetSubkey(registryRootPath, presetKey, subExistedBefore, subNeedsFullInit, previousSubValues, hadPreviousSubFanTable, previousSubFanTable)
+              : null;
+            error = string.IsNullOrEmpty(rbErr) ? subEx.Message : $"{subEx.Message}（子键回滚失败：{rbErr}）";
+            return false;
+          }
+        }
+
+        // Write global FanTable; roll back custom preset subkey if root write fails and report any rollback failure.
+        try {
+          using (RegistryKey root = Registry.CurrentUser.CreateSubKey(registryRootPath)) {
+            if (root == null) throw new IOException("无法打开配置注册表项。");
+            root.SetValue("FanTable", newFanTable);
+          }
+        } catch (Exception rootEx) {
+          string rbErr = isCustom && subMutated
+            ? TryRollbackPresetSubkey(registryRootPath, presetKey, subExistedBefore, subNeedsFullInit, previousSubValues, hadPreviousSubFanTable, previousSubFanTable)
+            : null;
+          error = string.IsNullOrEmpty(rbErr) ? rootEx.Message : $"{rootEx.Message}（子键回滚失败：{rbErr}）";
+          return false;
+        }
+        return true;
+      } catch (Exception ex) {
+        error = ex.Message;
+        return false;
+      }
+    }
+
+    static string TryRollbackPresetSubkey(
+        string registryRootPath, string presetKey,
+        bool subExistedBefore, bool subNeedsFullInit,
+        Dictionary<string, Tuple<object, RegistryValueKind>> previousSubValues,
+        bool hadPreviousSubFanTable, string previousSubFanTable) {
+      try {
+        if (!subExistedBefore) {
+          using (RegistryKey root = Registry.CurrentUser.OpenSubKey(registryRootPath, true)) {
+            if (root == null) return "无法打开父级注册表项以清理新建子键。";
+            root.DeleteSubKeyTree(presetKey, false);
+          }
+          return null;
+        }
+        using (RegistryKey sub = Registry.CurrentUser.OpenSubKey(registryRootPath + @"\" + presetKey, true)) {
+          if (sub == null) return "无法重新打开预设子键。";
+          if (subNeedsFullInit && previousSubValues != null) {
+            foreach (string name in sub.GetValueNames()) {
+              if (!previousSubValues.ContainsKey(name)) sub.DeleteValue(name, false);
+            }
+            foreach (var kv in previousSubValues)
+              sub.SetValue(kv.Key, kv.Value.Item1, kv.Value.Item2);
+          } else {
+            if (hadPreviousSubFanTable) sub.SetValue("FanTable", previousSubFanTable);
+            else sub.DeleteValue("FanTable", false);
+          }
+        }
+        return null;
+      } catch (Exception ex) {
+        Logger.Error($"TryRollbackPresetSubkey({presetKey}) failed: {ex.Message}");
+        return ex.Message;
+      }
+    }
 
     static void SaveConfig(string configName = null) {
       // 内置预设下调整设置时，不再强制切换到 Custom1，直接保存注册表（不关联任何预设子键）
@@ -759,21 +945,61 @@ namespace OmenSuperHub {
       }
     }
 
+    static string ReadRegString(RegistryKey key, string name, string fallback) {
+      try {
+        object val = key.GetValue(name, null);
+        return val is string s ? s : fallback;
+      } catch { return fallback; }
+    }
+
+    static int ReadRegInt(RegistryKey key, string name, int fallback) {
+      try {
+        object val = key.GetValue(name, null);
+        if (val == null) return fallback;
+        return Convert.ToInt32(val, CultureInfo.InvariantCulture);
+      } catch { return fallback; }
+    }
+
+    static bool ReadRegBool(RegistryKey key, string name, bool fallback) {
+      try {
+        object val = key.GetValue(name, null);
+        if (val == null) return fallback;
+        return Convert.ToBoolean(val, CultureInfo.InvariantCulture);
+      } catch { return fallback; }
+    }
+
     static void ReadCorePresetValues(RegistryKey key, bool keepCurrentAsDefault) {
-      fanTable = (string)key.GetValue("FanTable", fanTable);
-      fanControl = (string)key.GetValue("FanControl", keepCurrentAsDefault ? fanControl : "auto");
-      tempSensitivity = (string)key.GetValue("TempSensitivity", keepCurrentAsDefault ? tempSensitivity : "high");
-      cpuPower = (string)key.GetValue("CpuPower", keepCurrentAsDefault ? cpuPower : "null");
-      gpuCoreOverclock = (int)key.GetValue("GpuCoreOverclock", keepCurrentAsDefault ? gpuCoreOverclock : -1);
-      gpuMemoryOverclock = (int)key.GetValue("GpuMemoryOverclock", keepCurrentAsDefault ? gpuMemoryOverclock : -1);
-      tgpPower = (string)key.GetValue("TgpPower", keepCurrentAsDefault ? tgpPower : "on");
-      ppabPower = (string)key.GetValue("PpabPower", keepCurrentAsDefault ? ppabPower : "on");
-      dState = (string)key.GetValue("DState", keepCurrentAsDefault ? dState : "normal");
-      gpuClock = (int)key.GetValue("GpuClock", keepCurrentAsDefault ? gpuClock : 0);
-      maxFrameRate = (int)key.GetValue("MaxFrameRate", keepCurrentAsDefault ? maxFrameRate : -1);
-      tppPower = (string)key.GetValue("TppPower", keepCurrentAsDefault ? tppPower : "null");
-      iccMax = (string)key.GetValue("IccMax", keepCurrentAsDefault ? iccMax : "null");
-      acLoadline = (string)key.GetValue("AcLoadLine", keepCurrentAsDefault ? acLoadline : "null");
+      fanTable = ReadRegString(key, "FanTable", keepCurrentAsDefault ? fanTable : "cool");
+      fanControl = ReadRegString(key, "FanControl", keepCurrentAsDefault ? fanControl : "auto");
+      tempSensitivity = ReadRegString(key, "TempSensitivity", keepCurrentAsDefault ? tempSensitivity : "high");
+      cpuPower = ReadRegString(key, "CpuPower", keepCurrentAsDefault ? cpuPower : "null");
+      gpuCoreOverclock = ReadRegInt(key, "GpuCoreOverclock", keepCurrentAsDefault ? gpuCoreOverclock : -1);
+      gpuMemoryOverclock = ReadRegInt(key, "GpuMemoryOverclock", keepCurrentAsDefault ? gpuMemoryOverclock : -1);
+      tgpPower = ReadRegString(key, "TgpPower", keepCurrentAsDefault ? tgpPower : "on");
+      ppabPower = ReadRegString(key, "PpabPower", keepCurrentAsDefault ? ppabPower : "on");
+      dState = ReadRegString(key, "DState", keepCurrentAsDefault ? dState : "normal");
+      gpuClock = ReadRegInt(key, "GpuClock", keepCurrentAsDefault ? gpuClock : 0);
+      maxFrameRate = ReadRegInt(key, "MaxFrameRate", keepCurrentAsDefault ? maxFrameRate : -1);
+      tppPower = ReadRegString(key, "TppPower", keepCurrentAsDefault ? tppPower : "null");
+      iccMax = ReadRegString(key, "IccMax", keepCurrentAsDefault ? iccMax : "null");
+      acLoadline = ReadRegString(key, "AcLoadLine", keepCurrentAsDefault ? acLoadline : "null");
+    }
+
+    static void ResetCustomPresetDefaults() {
+      fanTable = "cool";
+      fanControl = "auto";
+      tempSensitivity = "high";
+      cpuPower = "null";
+      tppPower = "null";
+      tgpPower = "on";
+      ppabPower = "on";
+      dState = "normal";
+      gpuCoreOverclock = -1;
+      gpuMemoryOverclock = -1;
+      gpuClock = 0;
+      maxFrameRate = -1;
+      iccMax = "null";
+      acLoadline = "null";
     }
 
     static void ApplyBuiltInPresetDefaults(string presetKey) {
@@ -810,16 +1036,18 @@ namespace OmenSuperHub {
             if (key != null) ReadCorePresetValues(key, keepCurrentAsDefault: false);
           }
         } else {
+          // Always reset custom preset fields BEFORE reading registry so missing/corrupt values never inherit prior preset's wattage.
+          ResetCustomPresetDefaults();
           using (RegistryKey key = Registry.CurrentUser.OpenSubKey($@"Software\OmenSuperHub\{presetKey}")) {
             if (key == null) return;
-            ReadCorePresetValues(key, keepCurrentAsDefault: true);
-            gpuCoreOverclock = (int)key.GetValue("GpuCoreOverclock", -1);
-            gpuMemoryOverclock = (int)key.GetValue("GpuMemoryOverclock", -1);
-            monitorCPU = Convert.ToBoolean(key.GetValue("MonitorCPU", monitorCPU));
-            if (hasNVIDIAGpu) monitorGPU = Convert.ToBoolean(key.GetValue("MonitorGPU", monitorGPU));
-            monitorFan = Convert.ToBoolean(key.GetValue("MonitorFan", monitorFan));
-            monitorRefreshRate = (string)key.GetValue("MonitorRefreshRate", monitorRefreshRate);
-            tempDisplayMode = (string)key.GetValue("TempDisplayMode", tempDisplayMode);
+            ReadCorePresetValues(key, keepCurrentAsDefault: false);
+            gpuCoreOverclock = ReadRegInt(key, "GpuCoreOverclock", -1);
+            gpuMemoryOverclock = ReadRegInt(key, "GpuMemoryOverclock", -1);
+            monitorCPU = ReadRegBool(key, "MonitorCPU", monitorCPU);
+            if (hasNVIDIAGpu) monitorGPU = ReadRegBool(key, "MonitorGPU", monitorGPU);
+            monitorFan = ReadRegBool(key, "MonitorFan", monitorFan);
+            monitorRefreshRate = ReadRegString(key, "MonitorRefreshRate", monitorRefreshRate);
+            tempDisplayMode = ReadRegString(key, "TempDisplayMode", tempDisplayMode);
           }
         }
       } catch (Exception ex) {
@@ -885,8 +1113,13 @@ namespace OmenSuperHub {
             cpuTempReady = gpuTempReady = tempReady = false;
             StartHardwareMonitor();
           } else {
-            if (!monitorCPU) { cpuTempReady = false; rawPowerCPU = 0f; CPUPower = 0f; }
-            if (!monitorGPU) { gpuTempReady = false; rawPowerGPU = 0f; GPUPower = 0f; }
+            long nowEnable = monitorClock.ElapsedMilliseconds;
+            lock (powerGate) {
+              if (!monitorCPU) { cpuTempReady = false; lastCpuTempMs = 0; rawPowerCPU = 0f; CPUPower = 0f; }
+              else if (lastCpuTempMs <= 0) cpuMonitorEnabledAtMs = nowEnable;
+              if (!monitorGPU) { gpuTempReady = false; lastGpuTempMs = 0; rawPowerGPU = 0f; GPUPower = 0f; }
+              else if (lastGpuTempMs <= 0) gpuMonitorEnabledAtMs = nowEnable;
+            }
             SetCpuMonitorState(monitorCPU);
             SetGpuMonitorState(monitorGPU);
           }
@@ -924,23 +1157,23 @@ namespace OmenSuperHub {
         case "low": respondSpeed = 0.04f; UpdateCheckedState("tempSensitivityGroup", Strings.FanRespLow); break;
       }
 
-      // CPU 功耗
+      // CPU 功耗（统一经 tppWriteLock 串行，避免与延迟 RestorePowerConfig 交错）
       if (isCPUPowerControlSupported) {
         if (cpuPower == "null") {
           UpdateCheckedState("cpuPowerGroup", Strings.NotSet);
         } else if (cpuPower == "max") {
-          SetCpuPowerLimit(254);
+          lock (tppWriteLock) SetCpuPowerLimit(254);
           SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, 254, v => $"{v} W");
           UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
         } else if (TryParseSuffixedInt(cpuPower, " W", 5, 254, out int value)) {
-          SetCpuPowerLimit((byte)value);
+          lock (tppWriteLock) SetCpuPowerLimit((byte)value);
           SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, value, v => $"{v} W");
           UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
         }
       }
 
       // GPU 电源状态
-      SetGpuPowerState(tgpPower == "on", ppabPower == "on", dState == "normal" ? 1 : 2);
+      lock (tppWriteLock) SetGpuPowerState(tgpPower == "on", ppabPower == "on", dState == "normal" ? 1 : 2);
       UpdateCheckedState("tgpPowerGroup", tgpPower == "on" ? Strings.Enable : Strings.Disable);
       UpdateCheckedState("ppabPowerGroup", ppabPower == "on" ? Strings.Enable : Strings.Disable);
       UpdateCheckedState("dStateGroup", dState == "normal" ? Strings.Standard : Strings.LowPower);
@@ -1004,15 +1237,15 @@ namespace OmenSuperHub {
         UpdateCheckedState("acLoadLineGroup", (180 - 10 * llVal).ToString());
       }
 
-      // TPP 延迟 1s 应用，避免与其他设置冲突（带版本号 + 电源会话 + 串行锁防竞态）
+      // TPP 延迟 1s 应用，避免与其他设置冲突（带独立 TPP 版本号 + 电源会话 + 串行锁防竞态）
       string tppSnapshot = tppPower;
-      int switchVer = Volatile.Read(ref presetSwitchVersion);
+      int tppVer = Volatile.Read(ref tppWriteVersion);
       int capturedEpoch = Volatile.Read(ref powerEpoch);
       System.Threading.Tasks.Task.Delay(1000).ContinueWith(_ => {
-        if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch) || switchVer != Volatile.Read(ref presetSwitchVersion)) return;
+        if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch) || tppVer != Volatile.Read(ref tppWriteVersion)) return;
         System.Action applyUi = null;
         lock (tppWriteLock) {
-          if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch) || switchVer != Volatile.Read(ref presetSwitchVersion)) return;
+          if (monitorClosing || monitorSleeping || capturedEpoch != Volatile.Read(ref powerEpoch) || tppVer != Volatile.Read(ref tppWriteVersion)) return;
           if (tppSnapshot == "null") {
             applyUi = () => UpdateCheckedState("tppPowerGroup", Strings.NotSet);
           } else if (tppSnapshot == "max") {
@@ -1030,7 +1263,7 @@ namespace OmenSuperHub {
           }
         }
         if (applyUi != null) {
-          if (uiContext != null) uiContext.Post(s => { if (!monitorClosing && !monitorSleeping && capturedEpoch == Volatile.Read(ref powerEpoch) && switchVer == Volatile.Read(ref presetSwitchVersion)) applyUi(); }, null);
+          if (uiContext != null) uiContext.Post(s => { if (!monitorClosing && !monitorSleeping && capturedEpoch == Volatile.Read(ref powerEpoch) && tppVer == Volatile.Read(ref tppWriteVersion)) applyUi(); }, null);
           else applyUi();
         }
       });
@@ -1055,9 +1288,14 @@ namespace OmenSuperHub {
     /// 切换预设时调用。设置内置预设的默认字段值（或从注册表读取自定义预设），
     /// 保存到注册表，然后应用到硬件。
     /// </summary>
-    static void applyPresetLogic(string targetPreset) {
+    static void applyPresetLogic(string targetPreset, bool cancelPowerAuto = true) {
       if (IsFanCleaning) return;
+      if (cancelPowerAuto) CancelPendingPowerAutoSwitch();
       Interlocked.Increment(ref presetSwitchVersion);
+      Interlocked.Increment(ref cpuWriteVersion);
+      Interlocked.Increment(ref gpuWriteVersion);
+      Interlocked.Increment(ref tppWriteVersion);
+      Interlocked.Increment(ref fanCurveVersion);
       string previousPreset = currentPreset;
       currentPreset = targetPreset;
 
@@ -1094,8 +1332,12 @@ namespace OmenSuperHub {
             floatingBar = "on";
             floatingBarLoc = "right";
             floatingBarBg = "none";
+            trayScrollSwitch = "off";
             MonitorOverlay.StyleKey = floatingBarBg;
+            RestoreOmenKeyAction();
+            SyncTrayScrollHook(delay: true);
             applyPresetLogic(platformSettings != null ? "PresetExtreme" : "PresetCustom1");
+            SaveConfig("TrayScrollSwitch");
             if (monitorCPU || monitorGPU) StartHardwareMonitor();
             UpdateCheckedState("floatingBarGroup", Strings.FloatingShow);
             QueueRedraw();
@@ -1140,12 +1382,12 @@ namespace OmenSuperHub {
                   ChangeDBState(true);
                   UpdateCheckedState("DBGroup", Strings.DbNormal);
                 } else {
-                  countDB = countDBInit + 60;
+                  Volatile.Write(ref _dbUnlockActive, 1);
+                  Volatile.Write(ref countDB, countDBInit + 60);
                   // 启用DB驱动
                   ChangeDBState(true);
                   SetGpuPowerState(true, true);
-                  performanceControlMenu.Enabled = false;
-                  performanceControlMenu.ToolTipText = Strings.UnavailableReasonTip(countDB + 1);
+                  SyncDbMenuState(false, Strings.UnavailableReasonTip(countDBInit + 61));
                   UpdateCheckedState("DBGroup", Strings.DbUnlocked);
                 }
                 break;
@@ -1169,7 +1411,7 @@ namespace OmenSuperHub {
 
           customIcon = (string)key.GetValue("CustomIcon", "original");
           switch (customIcon) {
-            case "original": trayIcon.Icon = Properties.Resources.smallfan; UpdateCheckedState("customIconGroup", Strings.IconOriginal); break;
+            case "original": SetTrayIconOwned(Properties.Resources.smallfan, owned: false); UpdateCheckedState("customIconGroup", Strings.IconOriginal); break;
             case "custom": SetCustomIcon(); UpdateCheckedState("customIconGroup", Strings.IconCustom); break;
             case "dynamic": UpdateDynamicIcon(); UpdateCheckedState("customIconGroup", Strings.IconDynamic); break;
           }
@@ -1213,6 +1455,17 @@ namespace OmenSuperHub {
           autoFanProtect = (string)key.GetValue("AutoFanProtect", "on");
           UpdateCheckedState("autoFanProtectGroup", autoFanProtect == "on" ? Strings.FanAutoProtectOn : Strings.FanAutoProtectOff);
 
+          trayScrollSwitch = string.Equals((string)key.GetValue("TrayScrollSwitch", "on"), "off", StringComparison.OrdinalIgnoreCase) ? "off" : "on";
+          SyncTrayScrollHook(delay: true);
+
+          powerAutoSwitch = string.Equals((string)key.GetValue("PowerAutoSwitch", "off"), "on", StringComparison.OrdinalIgnoreCase) ? "on" : "off";
+          string acP = (string)key.GetValue("PowerAcPreset", "PresetCustom3");
+          powerAcPreset = IsCustomPreset(acP) ? acP : "PresetCustom3";
+          string batP = (string)key.GetValue("PowerBatteryPreset", "PresetCustom4");
+          powerBatteryPreset = IsCustomPreset(batP) ? batP : "PresetCustom4";
+          try { powerSwitchDelaySec = Math.Max(0, Math.Min(15, Convert.ToInt32(key.GetValue("PowerSwitchDelaySec", 3)))); }
+          catch { powerSwitchDelaySec = 3; }
+
           UpdateMonitorMetricCheckedStates();
 
           appLanguage = (string)key.GetValue("AppLanguage", "zh-CN");
@@ -1221,6 +1474,29 @@ namespace OmenSuperHub {
       } catch (Exception ex) {
         Logger.Error($"RestoreConfig: {ex.Message}");
       }
+    }
+
+    static void WritePresetFieldsToKey(RegistryKey key, string fanTableValue) {
+      key.SetValue("FanTable", fanTableValue);
+      key.SetValue("FanControl", fanControl);
+      key.SetValue("TempSensitivity", tempSensitivity);
+      key.SetValue("CpuPower", cpuPower);
+      key.SetValue("TgpPower", tgpPower);
+      key.SetValue("PpabPower", ppabPower);
+      key.SetValue("DState", dState);
+      key.SetValue("GpuCoreOverclock", gpuCoreOverclock);
+      key.SetValue("GpuMemoryOverclock", gpuMemoryOverclock);
+      key.SetValue("GpuClock", gpuClock);
+      key.SetValue("MaxFrameRate", maxFrameRate);
+      key.SetValue("TppPower", tppPower);
+      key.SetValue("IccMax", iccMax);
+      key.SetValue("AcLoadLine", acLoadline);
+      key.SetValue("MonitorCPU", monitorCPU);
+      if (hasNVIDIAGpu) key.SetValue("MonitorGPU", monitorGPU);
+      key.SetValue("MonitorFan", monitorFan);
+      key.SetValue("MonitorRefreshRate", monitorRefreshRate);
+      key.SetValue("TempDisplayMode", tempDisplayMode);
+      foreach (var m in MonitorMetrics) key.SetValue(m.Key, m.Get());
     }
 
     /// <summary>
@@ -1232,26 +1508,7 @@ namespace OmenSuperHub {
       try {
         using (RegistryKey key = Registry.CurrentUser.CreateSubKey($@"Software\OmenSuperHub\{presetKey}")) {
           if (key == null) return;
-          key.SetValue("FanTable", fanTable);
-          key.SetValue("FanControl", fanControl);
-          key.SetValue("TempSensitivity", tempSensitivity);
-          key.SetValue("CpuPower", cpuPower);
-          key.SetValue("TgpPower", tgpPower);
-          key.SetValue("PpabPower", ppabPower);
-          key.SetValue("DState", dState);
-          key.SetValue("GpuCoreOverclock", gpuCoreOverclock);
-          key.SetValue("GpuMemoryOverclock", gpuMemoryOverclock);
-          key.SetValue("GpuClock", gpuClock);
-          key.SetValue("MaxFrameRate", maxFrameRate);
-          key.SetValue("TppPower", tppPower);
-          key.SetValue("IccMax", iccMax);
-          key.SetValue("AcLoadLine", acLoadline);
-          key.SetValue("MonitorCPU", monitorCPU);
-          if (hasNVIDIAGpu) key.SetValue("MonitorGPU", monitorGPU);
-          key.SetValue("MonitorFan", monitorFan);
-          key.SetValue("MonitorRefreshRate", monitorRefreshRate);
-          key.SetValue("TempDisplayMode", tempDisplayMode);
-          foreach (var m in MonitorMetrics) key.SetValue(m.Key, m.Get());
+          WritePresetFieldsToKey(key, fanTable);
         }
       } catch { }
     }

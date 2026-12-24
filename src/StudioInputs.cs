@@ -30,9 +30,12 @@ namespace OmenSuperHub {
         AccessibleDescription=Text;Invalidate();SelectedIndexChanged?.Invoke(this,EventArgs.Empty);
       }
     }
+    internal bool IsPopupOpen => popup.Visible;
     internal void SetIndexSilent(int value) {
       if(value<0 || value>=items.Length)return;
-      index=value;Text=Display(items[value]);
+      string nextText=Display(items[value]);
+      if(value==index && Text==nextText)return;
+      index=value;Text=nextText;
       AccessibleDescription=Text;Invalidate();
     }
     internal void SetItemSilent(string value) {
@@ -40,16 +43,27 @@ namespace OmenSuperHub {
       if(i>=0)SetIndexSilent(i);
     }
     internal void SetOptions(string[] values,Func<string,string> display,string selected) {
-      items=values ?? new string[0];
       if(display!=null)Display=display;
-      popup.Items.Clear();
-      for(int i=0;i<items.Length;i++) {
-        int option=i;popup.Items.Add("",null,(s,e)=>SelectedIndex=option);
+      var nextItems=values ?? new string[0];
+      bool sameItems=items!=null && items.Length==nextItems.Length;
+      if(sameItems) {
+        for(int i=0;i<nextItems.Length;i++) {
+          if(items[i]!=nextItems[i]){sameItems=false;break;}
+        }
+      }
+      if(!sameItems && !popup.Visible) {
+        items=nextItems;
+        popup.Items.Clear();
+        for(int i=0;i<items.Length;i++) {
+          int option=i;popup.Items.Add("",null,(s,e)=>SelectedIndex=option);
+        }
       }
       int idx=Array.IndexOf(items,selected);
       if(idx<0 && items.Length>0)idx=0;
+      string nextText=idx>=0?Display(items[idx]):"";
+      if(index==idx && Text==nextText)return;
       index=idx;
-      Text=idx>=0?Display(items[idx]):"";
+      Text=nextText;
       AccessibleDescription=Text;
       Invalidate();
     }
@@ -153,6 +167,7 @@ namespace OmenSuperHub {
       dpi=scale;DrawMode=DrawMode.OwnerDrawFixed;IntegralHeight=false;
       ItemHeight=(int)Math.Round(33*dpi);BorderStyle=BorderStyle.None;
       BackColor=Card;ForeColor=Ink;Cursor=Cursors.Hand;
+      HandleCreated+=(s,e)=>ApplyScrollTheme(this);
     }
     internal void ClearRows(){Items.Clear();enabled.Clear();anchor=destination=-1;}
     internal void AddRow(string id,bool visible){Items.Add(id);if(visible)enabled.Add(id);}
@@ -228,10 +243,15 @@ namespace OmenSuperHub {
     internal int LabelWidth = 45;
     internal Func<int,string> Formatter;
     int current, gestureStart;
-    bool hover,dragging,cleanRelease;
-    float dotR = 6f;
+    bool hover,dragging,cleanRelease,bubbleShown,keyGestureActive,lastKeyWasAutoRepeat;
+    readonly HashSet<Keys> heldAdjustKeys = new HashSet<Keys>();
+    readonly HashSet<Keys> suppressedKeys = new HashSet<Keys>();
+    Keys gestureKey = Keys.None;
+    const int WmKeyDown = 0x0100;
+    float dotR = 6f, bubbleAlpha;
+    Point bubbleTargetPos;
     LayeredPillWindow dragBubble;
-    internal bool IsDragging => dragging;
+    internal bool IsDragging => dragging || keyGestureActive;
     internal event EventHandler ValueChanged;
     internal event Action BeginGesture,EndGesture;
     internal event Action<int> Committed;
@@ -284,9 +304,15 @@ namespace OmenSuperHub {
         return true;
       });
     }
+    void HideDragBubble() {
+      StudioAnimator.Cancel(this,"bubble");
+      bubbleShown=false;
+      bubbleAlpha=0f;
+      dragBubble?.HidePopup();
+    }
     void UpdateDragBubble() {
       if(!dragging || !IsHandleCreated || !Visible) {
-        dragBubble?.HidePopup();
+        HideDragBubble();
         return;
       }
       string text=FormatText(current);
@@ -320,8 +346,35 @@ namespace OmenSuperHub {
       Point thumbScreen=PointToScreen(new Point((int)Math.Round(thumbLogicalX*dpi),(int)Math.Round((Height/dpi/2f-10f)*dpi)));
       int sx=thumbScreen.X-bmpW/2;
       int sy=thumbScreen.Y-(int)Math.Round(28f*dpi)-(int)Math.Round(pad*dpi);
+      bubbleTargetPos=new Point(sx,sy);
       var owner=FindForm();
-      dragBubble.Present(owner,bmp,new Point(sx,sy),255);
+      if(!bubbleShown) {
+        bubbleShown=true;
+        if(StudioAnimator.AnimationsEnabled) {
+          bubbleAlpha=0f;
+          int startY=sy+(int)Math.Round(4f*dpi);
+          dragBubble.Present(owner,bmp,new Point(sx,startY),0);
+          float elapsed=0f;
+          const float dur=0.09f;
+          StudioAnimator.Start(this,"bubble",dt=>{
+            if(!dragging || dragBubble==null || dragBubble.IsDisposed || !dragBubble.Visible) return false;
+            elapsed+=dt;
+            float p=StudioAnimator.EaseOutCubic(elapsed/dur);
+            bubbleAlpha=p;
+            int curY=bubbleTargetPos.Y+(int)Math.Round((1f-p)*4f*dpi);
+            dragBubble.RepositionAndFade(new Point(bubbleTargetPos.X,curY),(byte)Math.Round(255f*p));
+            if(elapsed>=dur){bubbleAlpha=1f;dragBubble.RepositionAndFade(bubbleTargetPos,255);return false;}
+            return true;
+          });
+        } else {
+          bubbleAlpha=1f;
+          dragBubble.Present(owner,bmp,bubbleTargetPos,255);
+        }
+      } else {
+        byte a=(byte)Math.Max(1,Math.Min(255,(int)Math.Round(255f*bubbleAlpha)));
+        int curY=sy+(int)Math.Round((1f-bubbleAlpha)*4f*dpi);
+        dragBubble.Present(owner,bmp,new Point(sx,curY),a);
+      }
     }
     protected override void OnMouseEnter(EventArgs e){base.OnMouseEnter(e);hover=true;AnimateDot(dragging?5f:(Enabled?7f:6f));}
     protected override void OnMouseLeave(EventArgs e){base.OnMouseLeave(e);hover=false;AnimateDot(dragging?5f:6f);}
@@ -329,6 +382,7 @@ namespace OmenSuperHub {
       HideFocusCues(this);
       base.OnMouseDown(e);
       if(!Enabled || e.Button!=MouseButtons.Left || e.X/dpi>Track+20)return;
+      if(keyGestureActive) CancelKeyGesture();
       Focus();gestureStart=current;cleanRelease=false;Capture=true;dragging=true;AnimateDot(5f);BeginGesture?.Invoke();Seek(e.X);UpdateDragBubble();Invalidate();
     }
     protected override void OnMouseWheel(MouseEventArgs e) {
@@ -345,22 +399,39 @@ namespace OmenSuperHub {
         cleanRelease=true;
         dragging=false;
         Capture=false;
-        dragBubble?.HidePopup();
+        HideDragBubble();
         AnimateDot(hover && Enabled?7f:6f);
         EndGesture?.Invoke();
         Committed?.Invoke(current);
         Invalidate();
       }
     }
+    protected override void WndProc(ref Message m) {
+      if(m.Msg==WmKeyDown)
+        lastKeyWasAutoRepeat=(((long)m.LParam >> 30) & 1L)!=0;
+      base.WndProc(ref m);
+    }
     internal void CancelActiveGesture() {
       CancelDrag();
+      CancelKeyGesture();
+    }
+    void CancelKeyGesture() {
+      foreach(var k in heldAdjustKeys) suppressedKeys.Add(k);
+      if(gestureKey!=Keys.None) suppressedKeys.Add(gestureKey);
+      gestureKey=Keys.None;
+      if(!keyGestureActive)return;
+      keyGestureActive=false;
+      EndGesture?.Invoke();
+      SetValueSilent(gestureStart);
+      Cancelled?.Invoke();
+      Invalidate();
     }
     void CancelDrag() {
       if(!dragging)return;
       dragging=false;
       cleanRelease=false;
       if(Capture)Capture=false;
-      dragBubble?.HidePopup();
+      HideDragBubble();
       AnimateDot(hover && Enabled?7f:6f);
       EndGesture?.Invoke();
       SetValueSilent(gestureStart);
@@ -375,27 +446,82 @@ namespace OmenSuperHub {
       var k=keyData&Keys.KeyCode;
       return k==Keys.Left || k==Keys.Right || k==Keys.Up || k==Keys.Down || k==Keys.Escape || k==Keys.Enter || base.IsInputKey(keyData);
     }
+    static bool IsAdjustKey(Keys k) =>
+      k==Keys.Left || k==Keys.Right || k==Keys.Up || k==Keys.Down || k==Keys.Home || k==Keys.End;
     protected override void OnKeyDown(KeyEventArgs e){
       if(!Enabled){base.OnKeyDown(e);return;}
       int d=Math.Max(1,Step);
-      if(e.KeyCode==Keys.Escape && dragging) {
-        CancelDrag();e.Handled=true;return;
+      if(dragging) {
+        if(e.KeyCode==Keys.Escape) { CancelDrag(); e.Handled=true; return; }
+        if(IsAdjustKey(e.KeyCode)) {
+          heldAdjustKeys.Add(e.KeyCode);
+          suppressedKeys.Add(e.KeyCode);
+          e.Handled=true; return;
+        }
+        if(e.KeyCode==Keys.Enter) {
+          e.Handled=true; return;
+        }
+        base.OnKeyDown(e); return;
       }
-      if(e.KeyCode==Keys.Left || e.KeyCode==Keys.Down){Value-=d;e.Handled=true;}
-      else if(e.KeyCode==Keys.Right || e.KeyCode==Keys.Up){Value+=d;e.Handled=true;}
-      else if(e.KeyCode==Keys.Home){Value=low;e.Handled=true;}
-      else if(e.KeyCode==Keys.End){Value=high;e.Handled=true;}
-      else if(e.KeyCode==Keys.Enter){Committed?.Invoke(current);e.Handled=true;}
-      else base.OnKeyDown(e);
+      if(e.KeyCode==Keys.Escape && keyGestureActive) {
+        CancelKeyGesture();e.Handled=true;return;
+      }
+      if(IsAdjustKey(e.KeyCode)) {
+        bool isFreshPress=!lastKeyWasAutoRepeat && !heldAdjustKeys.Contains(e.KeyCode);
+        heldAdjustKeys.Add(e.KeyCode);
+        // Block held-key auto-repeat after CancelKeyGesture (Esc or preset switch) until physical KeyUp.
+        if(suppressedKeys.Contains(e.KeyCode)) { e.Handled=true; return; }
+        if(!keyGestureActive) {
+          if(lastKeyWasAutoRepeat) { e.Handled=true; return; }
+          keyGestureActive=true;
+          gestureKey=e.KeyCode;
+          gestureStart=current;
+          BeginGesture?.Invoke();
+        } else if(isFreshPress) {
+          gestureKey=e.KeyCode;
+        }
+        if(e.KeyCode==Keys.Left || e.KeyCode==Keys.Down) Value-=d;
+        else if(e.KeyCode==Keys.Right || e.KeyCode==Keys.Up) Value+=d;
+        else if(e.KeyCode==Keys.Home) Value=low;
+        else if(e.KeyCode==Keys.End) Value=high;
+        e.Handled=true;
+      } else if(e.KeyCode==Keys.Enter){
+        if(!keyGestureActive) {
+          if(lastKeyWasAutoRepeat) { e.Handled=true; return; }
+          BeginGesture?.Invoke(); EndGesture?.Invoke();
+        } else {
+          keyGestureActive=false;
+          gestureKey=Keys.None;
+          foreach(var k in heldAdjustKeys) suppressedKeys.Add(k);
+          EndGesture?.Invoke();
+        }
+        Committed?.Invoke(current);
+        e.Handled=true;
+      } else base.OnKeyDown(e);
     }
     protected override void OnKeyUp(KeyEventArgs e) {
       base.OnKeyUp(e);
-      if(!Enabled)return;
-      if(e.KeyCode==Keys.Left || e.KeyCode==Keys.Right || e.KeyCode==Keys.Up || e.KeyCode==Keys.Down || e.KeyCode==Keys.Home || e.KeyCode==Keys.End)
+      if(IsAdjustKey(e.KeyCode)) heldAdjustKeys.Remove(e.KeyCode);
+      if(suppressedKeys.Remove(e.KeyCode)) return;
+      if(!Enabled || dragging)return;
+      if(keyGestureActive && IsAdjustKey(e.KeyCode) && e.KeyCode==gestureKey) {
+        keyGestureActive=false;
+        gestureKey=Keys.None;
+        // Suppress any remaining older held adjust keys until physically released.
+        foreach(var k in heldAdjustKeys) suppressedKeys.Add(k);
+        EndGesture?.Invoke();
         Committed?.Invoke(current);
+      }
     }
     protected override void OnGotFocus(EventArgs e){base.OnGotFocus(e);Invalidate();}
-    protected override void OnLostFocus(EventArgs e){base.OnLostFocus(e);Invalidate();}
+    protected override void OnLostFocus(EventArgs e){
+      base.OnLostFocus(e);
+      if(keyGestureActive) CancelKeyGesture();
+      heldAdjustKeys.Clear();
+      suppressedKeys.Clear();
+      gestureKey=Keys.None;
+      Invalidate();
+    }
     protected override void OnPaint(PaintEventArgs e){
       var g=e.Graphics;
       using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
@@ -412,7 +538,12 @@ namespace OmenSuperHub {
     }
     protected override void OnVisibleChanged(EventArgs e) {
       base.OnVisibleChanged(e);
-      if(!Visible) dragBubble?.HidePopup();
+      if(!Visible) CancelActiveGesture();
+    }
+    protected override void OnEnabledChanged(EventArgs e) {
+      base.OnEnabledChanged(e);
+      if(!Enabled) CancelActiveGesture();
+      Invalidate();
     }
     protected override void Dispose(bool disposing) {
       if(disposing) {
@@ -457,6 +588,7 @@ namespace OmenSuperHub {
         SelectionChanged?.Invoke(selected);
       }
     }
+    internal float FontSize = FontBody;
     internal StudioSegmented(float scale,string[] options) {
       dpi=scale;labels=options ?? new string[0];
       DoubleBuffered=true;TabStop=true;BackColor=Card;Cursor=Cursors.Hand;
@@ -555,7 +687,7 @@ namespace OmenSuperHub {
       for(int i=0;i<labels.Length;i++) {
         float x=3+i*seg;
         bool isSel=i==selected;
-        Label(g,labels[i],x,1,seg,h-6.5f,FontBody,!Enabled?TextDisabled:isSel?Ink:Muted,false,StringAlignment.Center);
+        Label(g,labels[i],x,1,seg,h-6.5f,FontSize,!Enabled?TextDisabled:isSel?Ink:Muted,false,StringAlignment.Center);
       }
       if(Focused && ShowFocusCues) FocusRing(g,1,1,w-2,h-2,ControlRadius+2);
     }

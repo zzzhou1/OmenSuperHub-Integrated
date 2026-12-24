@@ -280,7 +280,8 @@ partial class FeatureChecks {
           Call(editor,"ApplyProfile",cp);
           Capture(editor,"edit");
           updated=true;
-          ((Button)editor.AcceptButton).PerformClick();
+          Check(editor.AcceptButton==null,"curve editor should not bind Enter to Save");
+          ((Button)Field(editor,"primarySaveButton")).PerformClick();
         };
         timer.Start();((Button)Field(f,"edit")).PerformClick();
         Check(updated && (int)rpm.GetValue(((IList)Prop(Curve(trial,Id(entry)),"CpuPoints"))[0],null)==1250,"editor callback");

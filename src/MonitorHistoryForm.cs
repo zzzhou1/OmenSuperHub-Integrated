@@ -27,7 +27,8 @@ namespace OmenSuperHub {
     // This form is also built standalone by the history reader tests (pure neutral Fluent 2 Dark/Light).
     private static bool lightMode;
     private static Color Page { get { return lightMode ? Color.FromArgb(243, 243, 243) : Color.FromArgb(32, 32, 32); } }
-    private static Color Card { get { return lightMode ? Color.FromArgb(255, 255, 255) : Color.FromArgb(43, 43, 43); } }
+    private static Color Card { get { return lightMode ? Color.FromArgb(255, 255, 255) : Color.FromArgb(44, 44, 44); } }
+    private static Color ControlFill { get { return lightMode ? Color.FromArgb(251, 251, 251) : Color.FromArgb(55, 55, 55); } }
     private static Color CardStroke { get { return lightMode ? Color.FromArgb(15, 0, 0, 0) : Color.FromArgb(52, 0, 0, 0); } }
     private static Color Edge { get { return lightMode ? Color.FromArgb(16, 0, 0, 0) : Color.FromArgb(18, 255, 255, 255); } }
     private static Color EdgeBevel { get { return lightMode ? Color.FromArgb(42, 0, 0, 0) : Color.FromArgb(30, 255, 255, 255); } }
@@ -38,12 +39,11 @@ namespace OmenSuperHub {
     private static Color Muted { get { return lightMode ? Color.FromArgb(96, 96, 96) : Color.FromArgb(200, 200, 200); } }
     private static Color Soft { get { return lightMode ? Color.FromArgb(138, 138, 138) : Color.FromArgb(154, 154, 154); } }
     private static Color Header { get { return Card; } }
-    private static Color HoverSurface { get { return lightMode ? Color.FromArgb(245, 245, 245) : Color.FromArgb(52, 52, 52); } }
+    private static Color HoverSurface { get { return lightMode ? Color.FromArgb(245, 245, 245) : Color.FromArgb(62, 62, 62); } }
     private static Color AltRow { get { return Card; } }
     private static Color Selected { get { return lightMode ? Color.FromArgb(231, 241, 250) : Color.FromArgb(39, 52, 62); } }
-    private static Color AccentInk { get { return lightMode ? Color.White : Color.Black; } }
-    private static Color AccentHover { get { return lightMode ? Color.FromArgb(26, 111, 191) : Color.FromArgb(90, 188, 233); } }
-    private static Color AccentEdge { get { return lightMode ? Color.FromArgb(102, 0, 0, 0) : Color.FromArgb(36, 0, 0, 0); } }
+    private static Color TipBg { get { return lightMode ? Color.FromArgb(255, 255, 255) : Color.FromArgb(50, 50, 50); } }
+    private static Color TipBorder { get { return lightMode ? Color.FromArgb(214, 214, 214) : Color.FromArgb(74, 74, 74); } }
     private static readonly Color[] DarkSeries = { Color.FromArgb(96, 205, 255), Color.FromArgb(180, 160, 255) };
     private static readonly Color[] LightSeries = { Color.FromArgb(0, 95, 184), Color.FromArgb(107, 92, 231) };
     private static Color[] Series { get { return lightMode ? LightSeries : DarkSeries; } }
@@ -84,6 +84,16 @@ namespace OmenSuperHub {
     private static extern IntPtr MonitorFromPoint(Point point, uint flags);
     [DllImport("shcore.dll")]
     private static extern int GetDpiForMonitor(IntPtr monitor, int type, out uint x, out uint y);
+    [DllImport("uxtheme.dll", CharSet = CharSet.Unicode)]
+    private static extern int SetWindowTheme(IntPtr hWnd, string pszSubAppName, string pszSubIdList);
+    private static void ApplyScrollChrome(Control c) {
+      if (c == null || c.IsDisposed || !c.IsHandleCreated) return;
+      try {
+        string theme = SystemInformation.HighContrast ? null : (lightMode ? "Explorer" : "DarkMode_Explorer");
+        SetWindowTheme(c.Handle, theme, null);
+      }
+      catch (DllNotFoundException) { } catch (EntryPointNotFoundException) { }
+    }
     private static float DetectDpi() {
       try {
         uint x, y;
@@ -131,10 +141,29 @@ namespace OmenSuperHub {
       Place(titleLabel, 22, 12, 210, 36);
       subtitleLabel.Text = "查看采样趋势与不同预设的表现"; subtitleLabel.ForeColor = Muted;
       Place(subtitleLabel, 22, 48, 232, 22);
+      // Owner-drawn Fluent 2 dark/light tooltip (replaces harsh yellow Win32 tooltip, standalone-compilable)
+      tip.OwnerDraw = true;
+      tip.Popup += (s, e) => {
+        string text = tip.GetToolTip(e.AssociatedControl);
+        if (string.IsNullOrEmpty(text)) return;
+        Size sz = TextRenderer.MeasureText(text, regular, new Size(Px(380), 0), TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+        e.ToolTipSize = new Size(sz.Width + Px(18), sz.Height + Px(12));
+      };
+      tip.Draw += (s, e) => {
+        bool hc = SystemInformation.HighContrast;
+        Color bgCol = hc ? SystemColors.Info : TipBg;
+        Color bdCol = hc ? SystemColors.WindowFrame : TipBorder;
+        Color fgCol = hc ? SystemColors.InfoText : Ink;
+        using (var bg = new SolidBrush(bgCol)) e.Graphics.FillRectangle(bg, e.Bounds);
+        using (var pen = new Pen(bdCol, 1f))
+          e.Graphics.DrawRectangle(pen, e.Bounds.X, e.Bounds.Y, e.Bounds.Width - 1, e.Bounds.Height - 1);
+        Rectangle tr = new Rectangle(e.Bounds.X + Px(9), e.Bounds.Y + Px(6), Math.Max(1, e.Bounds.Width - Px(18)), Math.Max(1, e.Bounds.Height - Px(12)));
+        TextRenderer.DrawText(e.Graphics, e.ToolTipText, regular, tr, fgCol, bgCol, TextFormatFlags.WordBreak | TextFormatFlags.NoPrefix);
+      };
       // Leave the middle of the header free for IntegratedEntry.AttachPreview.
       SetupPicker(mode, Modes, 0, 394, "指标");
       SetupPicker(period, Periods, 4, 254, "时间范围");
-      refreshBtn.Text = "刷新"; refreshBtn.Font = bold; refreshBtn.Cursor = Cursors.Hand;
+      refreshBtn.Text = "刷新"; refreshBtn.Font = regular; refreshBtn.Cursor = Cursors.Hand;
       refreshBtn.Click += (s, e) => UpdateView(true);
       tip.SetToolTip(refreshBtn, "重新读取历史文件  (F5)");
       Place(refreshBtn, -114, 23, 90, 36);
@@ -201,21 +230,25 @@ namespace OmenSuperHub {
         g.SmoothingMode = SmoothingMode.AntiAlias;
         float s = Height / 36f;
         bool hover = ClientRectangle.Contains(PointToClient(Cursor.Position));
-        using (var path = RoundedRectPath(0.5f, 0.5f, Width - 1f, Height - 1f, 12 * s))
-        using (var brush = new SolidBrush(hover ? AccentHover : Series[0]))
-        using (var edge = new Pen(AccentEdge, 1f))
-        using (var pen = new Pen(AccentInk, 1.4f * s) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round }) {
+        using (var path = RoundedRectPath(0.5f, 0.5f, Width - 1f, Height - 1f, 8 * s))
+        using (var brush = new SolidBrush(hover ? HoverSurface : ControlFill))
+        using (var border = new Pen(Edge, 1f))
+        using (var bevel = new Pen(EdgeBevel, 1f))
+        using (var pen = new Pen(Ink, 1.4f * s) { LineJoin = LineJoin.Round, StartCap = LineCap.Round, EndCap = LineCap.Round }) {
           g.FillPath(brush, path);
+          g.DrawPath(border, path);
           var clip = g.Save();
-          g.SetClip(new RectangleF(0, Height - 2f, Width, 3f));
-          g.DrawPath(edge, path);
+          g.SetClip(lightMode ? new RectangleF(0, Height - 2f, Width, 3f) : new RectangleF(0, 0, Width, 2f));
+          g.DrawPath(bevel, path);
           g.Restore(clip);
-          if (Focused && ShowFocusCues) g.DrawPath(Pens.White, path);
+          if (Focused && ShowFocusCues) {
+            using (var fp = new Pen(Series[0], 1.5f)) g.DrawPath(fp, path);
+          }
           g.DrawArc(pen, 16*s, 11*s, 14*s, 14*s, 205, 306);
           g.DrawLines(pen, new[] { new PointF(16*s, 10*s), new PointF(16*s, 16*s), new PointF(22*s, 16*s) });
         }
         int left = (int)(38 * s);
-        TextRenderer.DrawText(g, Text, Font, new Rectangle(left, 0, Width - left, Height), AccentInk,
+        TextRenderer.DrawText(g, Text, Font, new Rectangle(left, 0, Width - left, Height), Ink,
           TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine);
       }
     }
@@ -240,8 +273,8 @@ namespace OmenSuperHub {
         int d = Height * 2 / 5;
         bool hover = ClientRectangle.Contains(PointToClient(Cursor.Position)) || (Focused && ShowFocusCues);
         float s = Height / 36f;
-        using (var path = RoundedRectPath(0.5f, 0.5f, Width - 1f, Height - 1f, 12 * s))
-        using (var brush = new SolidBrush(hover ? HoverSurface : Card))
+        using (var path = RoundedRectPath(0.5f, 0.5f, Width - 1f, Height - 1f, 8 * s))
+        using (var brush = new SolidBrush(hover ? HoverSurface : ControlFill))
         using (var pen = new Pen(Edge, 1f))
         using (var bevel = new Pen(EdgeBevel, 1f)) {
           g.FillPath(brush, path);
@@ -328,40 +361,56 @@ namespace OmenSuperHub {
       table.Columns[0].HeaderCell.Style.Alignment = DataGridViewContentAlignment.MiddleLeft;
       table.Columns[0].DefaultCellStyle.Padding = table.Columns[0].HeaderCell.Style.Padding = new Padding(Px(12), 0, 0, 0);
       table.CellPainting += PaintTableHeader;
+      table.HandleCreated += (s, e) => ApplyScrollChrome(table);
       comparison.Controls.Add(table);
     }
 
     private void PaintTableHeader(object sender, DataGridViewCellPaintingEventArgs e) {
       if (e.RowIndex != -1 || e.ColumnIndex < 0) return;
-      e.PaintBackground(e.CellBounds, false);
-      string text = Convert.ToString(e.FormattedValue);
-      TextFormatFlags align = e.ColumnIndex == 0 ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
-      Rectangle r = e.CellBounds;
-      if (e.ColumnIndex == 0) { r.X += Px(12); r.Width -= Px(12); }
-      if (e.ColumnIndex == 2 || e.ColumnIndex == 4) {
-        Size sz = TextRenderer.MeasureText(e.Graphics, text, headerFont, r.Size, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
-        int dotD = Math.Max(4, Px(6));
-        int gap = Px(6);
-        int totalW = dotD + gap + sz.Width;
-        int startX = r.X + Math.Max(0, (r.Width - totalW) / 2);
-        int cy = r.Y + r.Height / 2;
-        e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
-        using (var b = new SolidBrush(Series[(e.ColumnIndex - 2) / 2]))
-          e.Graphics.FillEllipse(b, startX, cy - dotD / 2f, dotD, dotD);
-        TextRenderer.DrawText(e.Graphics, text, headerFont, new Rectangle(startX + dotD + gap, r.Y, sz.Width + Px(6), r.Height),
-          Muted, Card, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
-      } else {
-        TextRenderer.DrawText(e.Graphics, text, headerFont, r, Muted, Card,
-          align | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+      SmoothingMode prevSmooth = e.Graphics.SmoothingMode;
+      try {
+        e.Graphics.SmoothingMode = SmoothingMode.Default;
+        using (var bg = new SolidBrush(Card)) e.Graphics.FillRectangle(bg, e.CellBounds);
+        string text = Convert.ToString(e.FormattedValue);
+        TextFormatFlags align = e.ColumnIndex == 0 ? TextFormatFlags.Left : TextFormatFlags.HorizontalCenter;
+        Rectangle r = e.CellBounds;
+        if (e.ColumnIndex == 0) { r.X += Px(12); r.Width -= Px(12); }
+        if (e.ColumnIndex == 2 || e.ColumnIndex == 4) {
+          Size sz = TextRenderer.MeasureText(e.Graphics, text, headerFont, r.Size, TextFormatFlags.NoPadding | TextFormatFlags.SingleLine);
+          int dotD = Math.Max(4, Px(6));
+          int gap = Px(6);
+          int totalW = dotD + gap + sz.Width;
+          int startX = r.X + Math.Max(0, (r.Width - totalW) / 2);
+          int cy = r.Y + r.Height / 2;
+          e.Graphics.SmoothingMode = SmoothingMode.AntiAlias;
+          using (var b = new SolidBrush(Series[(e.ColumnIndex - 2) / 2]))
+            e.Graphics.FillEllipse(b, startX, cy - dotD / 2f, dotD, dotD);
+          e.Graphics.SmoothingMode = SmoothingMode.Default;
+          TextRenderer.DrawText(e.Graphics, text, headerFont, new Rectangle(startX + dotD + gap, r.Y, sz.Width + Px(6), r.Height),
+            Muted, Card, TextFormatFlags.Left | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        } else {
+          TextRenderer.DrawText(e.Graphics, text, headerFont, r, Muted, Card,
+            align | TextFormatFlags.VerticalCenter | TextFormatFlags.SingleLine | TextFormatFlags.NoPadding);
+        }
+        using (var pen = new Pen(Divider, 1f))
+          e.Graphics.DrawLine(pen, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
+      } finally {
+        e.Graphics.SmoothingMode = prevSmooth;
       }
-      using (var pen = new Pen(Divider, 1f))
-        e.Graphics.DrawLine(pen, e.CellBounds.Left, e.CellBounds.Bottom - 1, e.CellBounds.Right, e.CellBounds.Bottom - 1);
       e.Handled = true;
     }
 
     protected override void OnShown(EventArgs e) {
       base.OnShown(e);
       UpdateView(true);
+    }
+
+    protected override void OnSystemColorsChanged(EventArgs e) {
+      base.OnSystemColorsChanged(e);
+      if (!IsDisposed && !Disposing) {
+        ApplyScrollChrome(table);
+        Invalidate(true);
+      }
     }
 
     protected override bool ProcessCmdKey(ref Message msg, Keys keyData) {
@@ -373,6 +422,7 @@ namespace OmenSuperHub {
     protected override void Dispose(bool disposing) {
       if (disposing) {
         if (pending != null) pending.Cancel();
+        history = null;
         tip.Dispose();
       }
       base.Dispose(disposing);
@@ -422,6 +472,7 @@ namespace OmenSuperHub {
         SelectionForeColor = Ink
       };
       if (table.Rows.Count > 0) StyleSummaryRow(table.Rows[0]);
+      ApplyScrollChrome(table);
       table.Invalidate();
       trend.RefreshTheme();
     }
@@ -1034,6 +1085,7 @@ namespace OmenSuperHub {
 
       protected override void Dispose(bool disposing) {
         if (disposing) {
+          data = null;
           ReleaseBitmap();
           dashPen.Dispose();
         }

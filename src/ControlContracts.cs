@@ -122,6 +122,7 @@ namespace OmenSuperHub {
     internal string CurrentPreset;
     internal string CurrentPresetName;
     internal bool IsCustomPreset;
+    internal int PresetSwitchVersion;
     internal Dictionary<string, string> PresetNames = new Dictionary<string, string>();
     internal Dictionary<string, string> PresetSubtitles = new Dictionary<string, string>();
 
@@ -130,9 +131,16 @@ namespace OmenSuperHub {
     internal int ManualRpm;
     internal string FanTable = "cool"; // silent | cool | custom
     internal string ActiveCurveName;
+    internal string PersistedCurveId;
+    internal string PersistedCurveName;
+    internal string CurveError;
     internal string FanResponse = "high"; // realtime | high | medium | low
     internal bool AutoFanProtect = true;
     internal bool FanCleaning;
+    internal FanCurvePoint[] ActiveCpuCurve = new FanCurvePoint[0];
+    internal FanCurvePoint[] ActiveGpuCurve = new FanCurvePoint[0];
+    internal double? ControlCpuTemp;
+    internal double? ControlGpuTemp;
 
     // Performance
     internal int? CpuPowerWatts;
@@ -189,6 +197,12 @@ namespace OmenSuperHub {
 
     // System & Prefs
     internal bool AutoStart;
+    internal bool TrayScrollSwitch = true;
+    internal bool PowerAutoSwitch;
+    internal string PowerAcPreset = "PresetCustom3";
+    internal string PowerBatteryPreset = "PresetCustom4";
+    internal int PowerSwitchDelaySec = 3;
+    internal bool IsPowerOnline = true;
     internal string CustomIcon = "original"; // original | custom | dynamic
     internal bool Notices = true;
 
@@ -319,7 +333,7 @@ namespace OmenSuperHub {
     CommandResult SetFanAuto();
     CommandResult SetFanMax();
     CommandResult SetFanManualRpm(int rpm);
-    CommandResult SetFanTable(string table); // silent | cool | custom
+    CommandResult SetFanTable(string table, string expectedPreset = null, int? expectedPresetVersion = null, string expectedCurveId = null); // silent | cool | custom
     CommandResult SetFanResponse(string sensitivity); // realtime | high | medium | low
     CommandResult SetAutoFanProtect(bool enabled);
     CommandResult StartFanClean(IWin32Window owner);
@@ -359,6 +373,8 @@ namespace OmenSuperHub {
 
     // System
     CommandResult SetAutoStart(bool on);
+    CommandResult SetTrayScrollSwitch(bool on);
+    CommandResult SetPowerAutoSwitch(bool enabled, string acPreset, string batteryPreset, int delaySec);
     CommandResult SetCustomIcon(string mode); // original | custom | dynamic
     void OpenHelp();
   }

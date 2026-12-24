@@ -20,15 +20,75 @@ namespace OmenSuperHub {
       GpuPoints = gpuPoints.OrderBy(point => point.Temperature).ToList();
     }
 
+    internal const int MinHighTempFanRpm = 1200;
+
+    internal static bool IsSafeCurvePoints(IList<FanCurvePoint> points, out string reason) {
+      reason = null;
+      if (points == null || points.Count < 2) {
+        reason = "至少需要 2 个控制点。";
+        return false;
+      }
+      var seen = new HashSet<int>();
+      int maxTemp = int.MinValue, speedAtMaxTemp = 0;
+      for (int i = 0; i < points.Count; i++) {
+        var p = points[i];
+        if (p == null || p.Temperature < 0 || p.Temperature > 130 || p.FanSpeed < 0 || p.FanSpeed > 12000) {
+          reason = "温度或转速超出安全有效范围（0–130 °C，0–12000 RPM）。";
+          return false;
+        }
+        if (!seen.Add(p.Temperature)) {
+          reason = "存在重复的温度控制点。";
+          return false;
+        }
+        if (p.Temperature > maxTemp) {
+          maxTemp = p.Temperature;
+          speedAtMaxTemp = p.FanSpeed;
+        }
+      }
+      if (seen.Count < 2) {
+        reason = "至少需要 2 个不同温度的控制点。";
+        return false;
+      }
+      if (speedAtMaxTemp < MinHighTempFanRpm) {
+        reason = $"最高温度节点转速不能低于 {MinHighTempFanRpm} RPM（当前 {speedAtMaxTemp} RPM），以确保高负载散热安全。";
+        return false;
+      }
+      return true;
+    }
+
+    internal static void ValidateSafeCurve(FanCurveProfile profile) {
+      if (profile == null) throw new InvalidDataException(Strings.FanCurveInvalidFile);
+      if (!IsSafeCurvePoints(profile.CpuPoints, out string cpuErr))
+        throw new InvalidDataException("CPU 曲线不合规：" + cpuErr);
+      if (!IsSafeCurvePoints(profile.GpuPoints, out string gpuErr))
+        throw new InvalidDataException("GPU 曲线不合规：" + gpuErr);
+    }
+
     public List<FanCurvePoint> CpuPoints { get; }
     public List<FanCurvePoint> GpuPoints { get; }
 
     public static FanCurveProfile Load(string filePath) {
-      string[] lines = File.ReadAllLines(filePath);
-      if (lines.Length == 0)
-        throw new InvalidDataException(Strings.FanCurveInvalidFile);
+      return ParseLines(File.ReadAllLines(filePath), out _);
+    }
 
-      if (lines.Any(line => line.Contains("=")))
+    internal static FanCurveProfile ParseText(string text, out bool isNewFormat) {
+      if (string.IsNullOrEmpty(text))
+        throw new InvalidDataException(Strings.FanCurveInvalidFile);
+      string cleaned = text.TrimStart('\uFEFF');
+      string[] lines = cleaned.Replace("\r\n", "\n").Replace('\r', '\n').Split('\n');
+      return ParseLines(lines, out isNewFormat);
+    }
+
+    internal static FanCurveProfile ParseLines(string[] lines, out bool isNewFormat) {
+      if (lines == null || lines.Length == 0)
+        throw new InvalidDataException(Strings.FanCurveInvalidFile);
+      if (lines[0] != null && lines[0].Length > 0 && lines[0][0] == '\uFEFF') {
+        lines = (string[])lines.Clone();
+        lines[0] = lines[0].TrimStart('\uFEFF');
+      }
+
+      isNewFormat = lines.Any(line => line != null && line.Contains("="));
+      if (isNewFormat)
         return LoadKeyValueFormat(lines);
 
       return LoadLegacyCsvFormat(lines);
@@ -81,7 +141,7 @@ namespace OmenSuperHub {
       for (int index = 1; index < lines.Length; index++) {
         if (string.IsNullOrWhiteSpace(lines[index])) continue;
         string[] parts = lines[index].Split(',');
-        if (parts.Length < 6) continue;
+        if (parts.Length < 6) throw new InvalidDataException(Strings.FanCurveInvalidFile);
 
         cpuTemperatures.Add(ParseInteger(parts[0]));
         cpuSpeeds.Add(ParseInteger(parts[1]));

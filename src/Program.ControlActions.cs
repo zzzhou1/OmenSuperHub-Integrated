@@ -17,6 +17,9 @@ namespace OmenSuperHub {
     static readonly object tppWriteLock = new object();
     static readonly object fpsWriteLock = new object();
     static int presetSwitchVersion;
+    static int cpuWriteVersion;
+    static int gpuWriteVersion;
+    static int tppWriteVersion;
     static int fpsApplyVersion;
     static int fanCleanBusy;
     static int fanCleaningFlag;
@@ -239,6 +242,7 @@ namespace OmenSuperHub {
         return CommandResult.Fail("自动风扇需要至少开启 CPU 或 GPU 监控，请先在「系统与设置」开启监控。");
       lock (fanCommandLock) {
         fanControl = "auto";
+        ClearCommandedFanLevel();
         SetMaxFanSpeedOff();
         fanControlTimer?.Change(0, 1000);
       }
@@ -253,6 +257,7 @@ namespace OmenSuperHub {
       if (monitorSleeping || monitorClosing) return CommandResult.Fail("当前状态不可调整风扇。");
       lock (fanCommandLock) {
         fanControl = "max";
+        ClearCommandedFanLevel();
         SetMaxFanSpeedOn();
         fanControlTimer?.Change(Timeout.Infinite, Timeout.Infinite);
       }
@@ -262,7 +267,7 @@ namespace OmenSuperHub {
       return CommandResult.Success();
     }
 
-    static CommandResult ApplyFanManualRpmShared(int rpm) {
+    static CommandResult ApplyFanManualRpmShared(int rpm, bool persist = true) {
       if (IsFanCleaning) return CommandResult.Fail("正在执行风扇反转除尘，请先等待或停止除尘。");
       if (monitorSleeping || monitorClosing) return CommandResult.Fail("当前状态不可调整风扇。");
       int maxLevel = platformMaxFanSpeed > 0 ? (int)(platformMaxFanSpeed * 1.1 / 100) : 64;
@@ -272,36 +277,76 @@ namespace OmenSuperHub {
         fanControl = actualRpm + " RPM";
         SetMaxFanSpeedOff();
         fanControlTimer?.Change(Timeout.Infinite, Timeout.Infinite);
-        SetFanLevel((byte)level, (byte)level, Is3FanNb);
+        if (TrySetFanLevel((byte)level, (byte)level, Is3FanNb))
+          RecordCommandedFanLevel(level, level);
+        else
+          ClearCommandedFanLevel();
       }
       SyncTraySlider(fanTrackBar, fanValueLabel, level, v => $"{v * 100} RPM");
       UpdateCheckedState("fanControlGroup", Strings.SetFanSpeedSlider);
-      SaveConfig("FanControl");
+      if (persist) SaveConfig("FanControl");
       NotifyControlStateChanged();
       return CommandResult.Success();
     }
 
-    static CommandResult ApplyFanTableShared(string table) {
+    static CommandResult ApplyFanTableShared(string table, string expectedPreset = null, int? expectedPresetVersion = null, string expectedCurveId = null, bool enforceExpectedCurveId = false) {
       if (IsFanCleaning) return CommandResult.Fail("正在执行风扇反转除尘，请先等待或停止除尘。");
       if (monitorSleeping || monitorClosing) return CommandResult.Fail("当前状态不可切换风扇曲线。");
-      if (table == "silent") {
-        if (!SelectOriginalCurve()) return CommandResult.Fail("无法解除当前曲线库绑定。");
-        fanTable = "silent";
-        LoadFanConfig("silent.txt");
-        UpdateCheckedState("fanTableGroup", Strings.FanSilentMode);
-        SaveConfig("FanTable");
-      } else if (table == "cool") {
-        if (!SelectOriginalCurve()) return CommandResult.Fail("无法解除当前曲线库绑定。");
-        fanTable = "cool";
-        LoadFanConfig("cool.txt");
-        UpdateCheckedState("fanTableGroup", Strings.FanCoolMode);
-        SaveConfig("FanTable");
-      } else if (table == "custom") {
-        if (!ApplyCustomFanConfig()) return CommandResult.Fail("无法加载自定义曲线。");
-        UpdateCheckedState("fanTableGroup", Strings.FanCustomMode);
-      } else {
-        return CommandResult.Fail("未知曲线模式。");
+      if (expectedPreset != null && !string.Equals(currentPreset, expectedPreset, StringComparison.Ordinal))
+        return CommandResult.Fail("当前预设已变更，本次切换已取消。");
+      if (expectedPresetVersion.HasValue && Volatile.Read(ref presetSwitchVersion) != expectedPresetVersion.Value)
+        return CommandResult.Fail("当前预设已变更，本次切换已取消。");
+
+      string fileName, modeText;
+      if (table == "silent") { fileName = "silent.txt"; modeText = Strings.FanSilentMode; }
+      else if (table == "cool") { fileName = "cool.txt"; modeText = Strings.FanCoolMode; }
+      else if (table == "custom") { fileName = "custom.txt"; modeText = Strings.FanCustomMode; }
+      else return CommandResult.Fail("未知曲线模式。");
+
+      // Step 1: Pure read-only validation of target original curve before mutating any persisted binding or registry key.
+      if (!TryReadValidatedOriginalCurve(fileName, out FanCurveProfile loadedProfile, out bool needsLegacyMigration, out string readErr))
+        return CommandResult.Fail(readErr ?? "无法加载目标原版曲线。");
+
+      string slot = currentPreset;
+      string oldFanTable = fanTable;
+      CurveEntry oldActiveCurve = activeCurve;
+      string oldCurveError = curveError;
+      string oldOriginalCurveWarning = originalCurveWarning;
+
+      // Step 2: Check persisted binding identity & unbind if bound.
+      if (!TrySelectOriginalCurve(out string unbindErr, out string previousCurveId, expectedCurveId, enforceExpectedCurveId))
+        return CommandResult.Fail(string.IsNullOrWhiteSpace(unbindErr) ? "无法解除当前曲线库绑定。" : "无法解除当前曲线库绑定：" + unbindErr);
+
+      // Step 3: Persist FanTable to registry with explicit error checking & verified compensating rollback on failure (P1-05-B).
+      if (!TrySaveFanTable(slot, table, out string regErr)) {
+        fanTable = oldFanTable;
+        originalCurveWarning = oldOriginalCurveWarning;
+        if (!string.IsNullOrEmpty(previousCurveId)) {
+          bool bindingRestored = TryRestoreCurveBindingCompensation(slot, previousCurveId, out string rbErr);
+          if (bindingRestored) {
+            activeCurve = oldActiveCurve;
+            curveError = oldCurveError;
+            NotifyControlStateChanged();
+            return CommandResult.Fail("保存风扇曲线配置失败，已恢复原绑定：" + regErr);
+          }
+          activeCurve = null;
+          curveError = "保存风扇曲线配置失败且原绑定未能恢复：" + rbErr;
+          NotifyControlStateChanged();
+          return CommandResult.Fail($"保存风扇曲线配置失败（{regErr}），且原曲线绑定未能恢复（{rbErr}）。");
+        }
+        activeCurve = oldActiveCurve;
+        curveError = oldCurveError;
+        NotifyControlStateChanged();
+        return CommandResult.Fail("保存风扇曲线配置失败：" + regErr);
       }
+
+      // Step 4: All persistence succeeded — activate in memory first, migrate legacy CSV atomically if needed, and update UI.
+      fanTable = table;
+      originalCurveWarning = null;
+      LoadFanConfigFromProfile(loadedProfile);
+      if (needsLegacyMigration)
+        TryAtomicMigrateLegacyCurve(System.IO.Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fileName), loadedProfile);
+      UpdateCheckedState("fanTableGroup", modeText);
       NotifyControlStateChanged();
       return CommandResult.Success();
     }
@@ -378,6 +423,7 @@ namespace OmenSuperHub {
           Interlocked.Exchange(ref fanCleaningFlag, 0);
           Interlocked.Exchange(ref fanCleanBusy, 0);
           NotifyControlStateChanged();
+          TryReplayDeferredPowerAutoSwitch();
         }
       };
 
@@ -441,17 +487,20 @@ namespace OmenSuperHub {
 
     static CommandResult ApplyCpuPowerShared(int? watts) {
       if (!isCPUPowerControlSupported) return CommandResult.Fail("当前设备不支持 CPU 功耗限制。");
-      if (performanceControlMenu != null && !performanceControlMenu.Enabled)
+      if (IsDbUnlockBusy || (performanceControlMenu != null && !performanceControlMenu.Enabled))
         return CommandResult.Fail("性能控制暂时锁定，请稍后再试。");
-      if (watts.HasValue) {
-        int v = Math.Max(10, Math.Min(254, watts.Value));
-        cpuPower = v + " W";
-        SetCpuPowerLimit((byte)v);
-        SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, v, x => $"{x} W");
-        UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
-      } else {
-        cpuPower = "null";
-        UpdateCheckedState("cpuPowerGroup", Strings.NotSet);
+      Interlocked.Increment(ref cpuWriteVersion);
+      lock (tppWriteLock) {
+        if (watts.HasValue) {
+          int v = Math.Max(10, Math.Min(254, watts.Value));
+          cpuPower = v + " W";
+          SetCpuPowerLimit((byte)v);
+          SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, v, x => $"{x} W");
+          UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
+        } else {
+          cpuPower = "null";
+          UpdateCheckedState("cpuPowerGroup", Strings.NotSet);
+        }
       }
       SaveConfig("CpuPower");
       NotifyControlStateChanged();
@@ -461,11 +510,11 @@ namespace OmenSuperHub {
     static CommandResult ApplyTppPowerShared(int? watts) {
       if (platformSettings == null || !platformSettings.TppSupport)
         return CommandResult.Fail("当前设备不支持 TPP 联合功耗限制。");
-      if (performanceControlMenu != null && !performanceControlMenu.Enabled)
+      if (IsDbUnlockBusy || (performanceControlMenu != null && !performanceControlMenu.Enabled))
         return CommandResult.Fail("性能控制暂时锁定，请稍后再试。");
 
-      // Increment presetSwitchVersion BEFORE acquiring tppWriteLock so any delayed preset TPP write aborts.
-      Interlocked.Increment(ref presetSwitchVersion);
+      // Increment independent tppWriteVersion BEFORE acquiring tppWriteLock so delayed TPP restore aborts without disturbing CPU/GPU restore.
+      Interlocked.Increment(ref tppWriteVersion);
       lock (tppWriteLock) {
         if (watts.HasValue) {
           int v = Math.Max(20, Math.Min(254, watts.Value));
@@ -485,7 +534,7 @@ namespace OmenSuperHub {
 
     static CommandResult ApplyMaxFrameRateShared(int fps) {
       if (!hasNVIDIAGpu) return CommandResult.Fail("未检测到 NVIDIA 独立显卡。");
-      if (performanceControlMenu != null && !performanceControlMenu.Enabled)
+      if (IsDbUnlockBusy || (performanceControlMenu != null && !performanceControlMenu.Enabled))
         return CommandResult.Fail("性能控制暂时锁定，请稍后再试。");
       EnsureFrameRateMap();
       if (fps < 0) {
@@ -506,12 +555,15 @@ namespace OmenSuperHub {
     }
 
     static CommandResult ApplyGpuPowerShared(bool tgp, bool ppab, string nextDState) {
-      if (performanceControlMenu != null && !performanceControlMenu.Enabled)
+      if (IsDbUnlockBusy || (performanceControlMenu != null && !performanceControlMenu.Enabled))
         return CommandResult.Fail("性能控制暂时锁定，请稍后再试。");
-      tgpPower = tgp ? "on" : "off";
-      ppabPower = ppab ? "on" : "off";
-      dState = nextDState == "low" ? "low" : "normal";
-      SetGpuPowerState(tgp, ppab, dState == "normal" ? 1 : 2);
+      Interlocked.Increment(ref gpuWriteVersion);
+      lock (tppWriteLock) {
+        tgpPower = tgp ? "on" : "off";
+        ppabPower = ppab ? "on" : "off";
+        dState = nextDState == "low" ? "low" : "normal";
+        SetGpuPowerState(tgp, ppab, dState == "normal" ? 1 : 2);
+      }
       UpdateCheckedState("tgpPowerGroup", tgp ? Strings.Enable : Strings.Disable);
       UpdateCheckedState("ppabPowerGroup", ppab ? Strings.Enable : Strings.Disable);
       UpdateCheckedState("dStateGroup", dState == "normal" ? Strings.Standard : Strings.LowPower);
@@ -524,7 +576,7 @@ namespace OmenSuperHub {
 
     static CommandResult ApplyGfxModeShared(int code) {
       if (!hasNVIDIAGpu) return CommandResult.Fail("未检测到 NVIDIA 独立显卡。");
-      if (performanceControlMenu != null && !performanceControlMenu.Enabled)
+      if (IsDbUnlockBusy || (performanceControlMenu != null && !performanceControlMenu.Enabled))
         return CommandResult.Fail("性能控制暂时锁定，请稍后再试。");
       if (bootGfxModeCode < 0) bootGfxModeCode = GfxModeToCode(NvGraphicsMode);
       var target = CodeToGfxMode(code);
@@ -744,6 +796,53 @@ namespace OmenSuperHub {
       return CommandResult.Success();
     }
 
+    static CommandResult ApplyTrayScrollSwitchShared(bool enable) {
+      trayScrollSwitch = enable ? "on" : "off";
+      SyncTrayScrollHook(delay: false);
+      SaveConfig("TrayScrollSwitch");
+      NotifyControlStateChanged();
+      return CommandResult.Success(enable ? "已启用托盘滚轮切档" : "已关闭托盘滚轮切档并卸载全局鼠标钩子");
+    }
+
+    static CommandResult ApplyPowerAutoSwitchShared(bool enabled, string acPreset, string batteryPreset, int delaySec) {
+      if (!IsCustomPreset(acPreset) || !IsCustomPreset(batteryPreset))
+        return CommandResult.Fail("请选择有效的自定义预设。");
+      bool hadPending;
+      lock (powerAutoLock) { hadPending = pendingPowerAutoReq != null; }
+      powerAutoSwitch = enabled ? "on" : "off";
+      powerAcPreset = acPreset;
+      powerBatteryPreset = batteryPreset;
+      powerSwitchDelaySec = Math.Max(0, Math.Min(15, delaySec));
+      if (!enabled) {
+        CancelPendingPowerAutoSwitch(clearUnapplied: true);
+      } else if (hadPending) {
+        SchedulePowerAutoSwitch(powerOnline);
+      }
+      SaveConfig("PowerAutoSwitch");
+      SaveConfig("PowerAcPreset");
+      SaveConfig("PowerBatteryPreset");
+      SaveConfig("PowerSwitchDelaySec");
+      NotifyControlStateChanged();
+      return CommandResult.Success(enabled
+        ? $"已开启电源自动切档（插电→{GetPresetDisplayName(acPreset)} / 电池→{GetPresetDisplayName(batteryPreset)}）"
+        : "已关闭插拔电源自动切换预设");
+    }
+
+    static void SnapshotActiveCurves(out FanCurvePoint[] cpuPoints, out FanCurvePoint[] gpuPoints) {
+      lock (CPUTempFanMap) {
+        cpuPoints = CopyCurveMapLocked(CPUTempFanMap);
+        gpuPoints = CopyCurveMapLocked(GPUTempFanMap);
+      }
+    }
+
+    static FanCurvePoint[] CopyCurveMapLocked(SortedDictionary<float, int> map) {
+      if (map == null || map.Count == 0) return new FanCurvePoint[0];
+      var list = new FanCurvePoint[map.Count];
+      int i = 0;
+      foreach (var kv in map) list[i++] = new FanCurvePoint((int)Math.Round(kv.Key), kv.Value);
+      return list;
+    }
+
     static CommandResult ApplyCustomIconShared(string mode) {
       if (mode == "custom") {
         if (!CheckCustomIcon()) return CommandResult.Fail(Strings.NoCustomIcon);
@@ -758,7 +857,7 @@ namespace OmenSuperHub {
       } else {
         customIcon = "original";
         lastDynamicTemp = int.MinValue;
-        if (trayIcon != null) trayIcon.Icon = Properties.Resources.smallfan;
+        SetTrayIconOwned(Properties.Resources.smallfan, owned: false);
         UpdateCheckedState("customIconGroup", Strings.IconOriginal);
       }
       SaveConfig("CustomIcon");
@@ -932,20 +1031,33 @@ namespace OmenSuperHub {
           IsCustom = IsCustomPreset(k)
         }).ToArray();
         var hkSummary = BuildHotkeySummary(out bool hkEnabled, out int hkCount);
+        SnapshotActiveCurves(out var activeCpuCurve, out var activeGpuCurve);
+        ReadPersistedCurveBinding(currentPreset, out string persistedCurveId, out string persistedCurveName);
+        string perfLockTip = IsDbUnlockBusy
+          ? (string.IsNullOrEmpty(dbLockReason) ? Strings.UnavailableReasonTip(Volatile.Read(ref countDB) + 1) : dbLockReason)
+          : ((performanceControlMenu != null && !performanceControlMenu.Enabled) ? performanceControlMenu.ToolTipText : null);
 
         return new ControlSnapshot {
           CurrentPreset = currentPreset,
           CurrentPresetName = GetCurrentPresetDisplayName(),
           IsCustomPreset = IsCustomPreset(currentPreset),
+          PresetSwitchVersion = Volatile.Read(ref presetSwitchVersion),
           PresetNames = CurveLibrary.Slots.ToDictionary(k => k, GetPresetDisplayName),
           PresetSubtitles = GetCachedPresetSubtitles(),
           FanMode = mode,
           ManualRpm = manualRpm,
           FanTable = fanTable,
           ActiveCurveName = activeCurveName,
+          PersistedCurveId = persistedCurveId,
+          PersistedCurveName = persistedCurveName,
+          CurveError = curveError ?? originalCurveWarning,
           FanResponse = string.IsNullOrEmpty(tempSensitivity) ? "high" : tempSensitivity,
           AutoFanProtect = autoFanProtect == "on",
           FanCleaning = IsFanCleaning,
+          ActiveCpuCurve = activeCpuCurve,
+          ActiveGpuCurve = activeGpuCurve,
+          ControlCpuTemp = monitorCPU && cpuTempReady ? (double?)smoothedCPUTemp : null,
+          ControlGpuTemp = monitorGPU && gpuTempReady ? (double?)smoothedGPUTemp : null,
           CpuPowerWatts = ParseCpuPowerWatts(),
           TppWatts = ParseTppPowerWatts(),
           MaxFrameRate = maxFrameRate,
@@ -958,7 +1070,7 @@ namespace OmenSuperHub {
           PendingGfxModeCode = pendingGfxModeCode,
           PendingGfxModeLabel = pendingGfxModeCode >= 0 ? GfxModeFriendlyName(pendingGfxModeCode) : null,
           CanHotSwitch = supportHotSwitch && (NvGraphicsMode == GraphicsSwitcherMode.Optimus || NvGraphicsMode == GraphicsSwitcherMode.Hybrid),
-          PerfLockedReason = (performanceControlMenu != null && !performanceControlMenu.Enabled) ? performanceControlMenu.ToolTipText : null,
+          PerfLockedReason = perfLockTip,
           OmenKeyAction = OmenKeyActions.IsKnown(omenKey) ? omenKey : OmenKeyActions.Default,
           OmenKeyCandidates = GetOmenKeyPresetCandidateKeysReadOnly().ToArray(),
           OmenKeyAvailablePresets = availPresets,
@@ -993,6 +1105,12 @@ namespace OmenSuperHub {
           TempRaw = tempDisplayMode == "raw",
           PublishingPaused = publishingPaused,
           AutoStart = autoStart == "on",
+          TrayScrollSwitch = trayScrollSwitch == "on",
+          PowerAutoSwitch = powerAutoSwitch == "on",
+          PowerAcPreset = powerAcPreset,
+          PowerBatteryPreset = powerBatteryPreset,
+          PowerSwitchDelaySec = powerSwitchDelaySec,
+          IsPowerOnline = powerOnline,
           CustomIcon = customIcon ?? "original",
           Notices = phaseStore?.Value.ShowPreset == true,
           Reading = lastReading
@@ -1050,7 +1168,8 @@ namespace OmenSuperHub {
       public CommandResult SetFanAuto() => ApplyFanAutoShared();
       public CommandResult SetFanMax() => ApplyFanMaxShared();
       public CommandResult SetFanManualRpm(int rpm) => ApplyFanManualRpmShared(rpm);
-      public CommandResult SetFanTable(string table) => ApplyFanTableShared(table);
+      public CommandResult SetFanTable(string table, string expectedPreset = null, int? expectedPresetVersion = null, string expectedCurveId = null) =>
+        ApplyFanTableShared(table, expectedPreset, expectedPresetVersion, expectedCurveId, enforceExpectedCurveId: expectedPreset != null);
       public CommandResult SetFanResponse(string sensitivity) => ApplyFanResponseShared(sensitivity);
       public CommandResult SetAutoFanProtect(bool enabled) => ApplyAutoFanProtectShared(enabled);
       public CommandResult StartFanClean(IWin32Window owner) => StartFanCleanShared(owner);
@@ -1080,6 +1199,9 @@ namespace OmenSuperHub {
       public CommandResult SetTempRaw(bool raw) => ApplyTempDisplayShared(raw);
       public CommandResult SetPublishingPaused(bool paused) => ApplyPublishingPausedShared(paused);
       public CommandResult SetAutoStart(bool on) => ApplyAutoStartShared(on);
+      public CommandResult SetTrayScrollSwitch(bool on) => ApplyTrayScrollSwitchShared(on);
+      public CommandResult SetPowerAutoSwitch(bool enabled, string acPreset, string batteryPreset, int delaySec)
+        => ApplyPowerAutoSwitchShared(enabled, acPreset, batteryPreset, delaySec);
       public CommandResult SetCustomIcon(string mode) => ApplyCustomIconShared(mode);
       public void OpenHelp() { HelpForm.Instance.Show(); HelpForm.Instance.Activate(); }
     }

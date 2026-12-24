@@ -7,16 +7,24 @@ namespace LibreHardwareMonitor.Hardware.Gpu;
 
 internal sealed class NvidiaGpu : GenericGpu
 {
+    private const NvApi.NvStatus NvStatusGpuNotPowered = (NvApi.NvStatus)(-220);
+
+    private readonly int _adapterIndex;
     private readonly NvApi.NvPhysicalGpuHandle _handle;
-    private readonly NvidiaML.NvmlDevice? _nvmlDevice;
+    private NvidiaML.NvmlDevice? _nvmlDevice;
+    private bool _nvmlInitAttempted;
     private readonly Sensor _coreClock;
     private readonly Sensor _powerUsage;
     private readonly Sensor _temperature;
-    private bool _firstUpdate = true;
+    private readonly NvApi.NvDynamicPState[] _pStatesBuf = new NvApi.NvDynamicPState[NvApi.MAX_GPU_UTILIZATIONS];
+    private readonly NvApi.NvGpuClockFrequenciesDomain[] _clockDomainsBuf = new NvApi.NvGpuClockFrequenciesDomain[NvApi.MAX_GPU_PUBLIC_CLOCKS];
+    private int _workingClockVersion;
+    private int _powerStateCode = 1;
 
     public NvidiaGpu(int adapterIndex, NvApi.NvPhysicalGpuHandle handle, NvApi.NvDisplayHandle? displayHandle, ISettings settings)
         : base(GetName(handle), new Identifier("gpu-nvidia", adapterIndex.ToString(CultureInfo.InvariantCulture)), settings)
     {
+        _adapterIndex = adapterIndex;
         _handle = handle;
 
         // 温度传感器
@@ -30,49 +38,64 @@ internal sealed class NvidiaGpu : GenericGpu
             ActivateSensor(_coreClock);
         }
 
-        // 功率传感器 (NVML)
-        if (NvidiaML.IsAvailable || NvidiaML.Initialize())
-        {
-            if (NvApi.NvAPI_GPU_GetBusId(handle, out uint busId) == NvApi.NvStatus.OK)
-                _nvmlDevice = NvidiaML.NvmlDeviceGetHandleByPciBusId($" 0000:{busId:X2}:00.0") ?? NvidiaML.NvmlDeviceGetHandleByIndex(adapterIndex);
-            else
-                _nvmlDevice = NvidiaML.NvmlDeviceGetHandleByIndex(adapterIndex);
-
-            if (_nvmlDevice.HasValue)
-                _powerUsage = new Sensor("GPU Package", 0, SensorType.Power, this, settings);
-        }
+        // 功率传感器 (NVML)：延后至首次确认 GPU 处于 Active 状态再惰性获取句柄，避免构造阶段唤醒休眠独显
+        _powerUsage = new Sensor("GPU Package", 0, SensorType.Power, this, settings);
+        ActivateSensor(_powerUsage);
 
         Update();
+    }
+
+    private void EnsureNvmlDevice()
+    {
+        if (_nvmlInitAttempted)
+            return;
+        _nvmlInitAttempted = true;
+        if (NvidiaML.IsAvailable || NvidiaML.Initialize())
+        {
+            if (NvApi.NvAPI_GPU_GetBusId(_handle, out uint busId) == NvApi.NvStatus.OK)
+                _nvmlDevice = NvidiaML.NvmlDeviceGetHandleByPciBusId($" 0000:{busId:X2}:00.0") ?? NvidiaML.NvmlDeviceGetHandleByIndex(_adapterIndex);
+            else
+                _nvmlDevice = NvidiaML.NvmlDeviceGetHandleByIndex(_adapterIndex);
+        }
     }
 
     public override string DeviceId => null;
 
     public override HardwareType HardwareType => HardwareType.GpuNvidia;
 
+    public override int PowerStateCode => _powerStateCode;
+
     /// <summary>
-    /// 通过读取 GPU 性能状态判断是否休眠。
-    /// GPU 活跃时返回 OK，休眠时返回非 OK（如原始错误码 -216 对应 NVAPI_GPU_NOT_POWERED），
-    /// 且此调用本身不会唤醒 GPU。
+    /// 通过读取 GPU 动态性能状态判断是否通电而不唤醒休眠独显。
+    /// 返回 1=Active (OK), 2=Sleeping (NVAPI_GPU_NOT_POWERED = -220), 0=Unknown (其他驱动错误/重载)。
     /// </summary>
-    private bool IsGpuPowered()
+    private int ProbeGpuPowerState()
     {
         if (NvApi.NvAPI_GPU_GetDynamicPstatesInfoEx == null)
-            return true; // API 不可用时保守处理，允许读取
+            return 1; // API 不可用时保守按活跃处理
 
+        Array.Clear(_pStatesBuf, 0, _pStatesBuf.Length);
         var pStatesInfo = new NvApi.NvDynamicPStatesInfo
         {
             Version = (uint)NvApi.MAKE_NVAPI_VERSION<NvApi.NvDynamicPStatesInfo>(1),
-            Utilizations = new NvApi.NvDynamicPState[NvApi.MAX_GPU_UTILIZATIONS]
+            Utilizations = _pStatesBuf
         };
 
-        return NvApi.NvAPI_GPU_GetDynamicPstatesInfoEx(_handle, ref pStatesInfo) == NvApi.NvStatus.OK;
+        NvApi.NvStatus status = NvApi.NvAPI_GPU_GetDynamicPstatesInfoEx(_handle, ref pStatesInfo);
+        if (status == NvApi.NvStatus.OK)
+            return 1;
+        if (status == NvStatusGpuNotPowered)
+            return 2;
+        return 0;
     }
 
     public override void Update()
     {
         try
         {
-            if (!_firstUpdate && !IsGpuPowered())
+            int state = ProbeGpuPowerState();
+            _powerStateCode = state;
+            if (state != 1)
             {
                 _temperature.Value = null;
                 if (_powerUsage != null)
@@ -81,8 +104,6 @@ internal sealed class NvidiaGpu : GenericGpu
                     _coreClock.Value = null;
                 return;
             }
-            else
-                _firstUpdate = false;
 
             // 温度
             var thermalSettings = new NvApi.NvThermalSettings
@@ -95,6 +116,10 @@ internal sealed class NvidiaGpu : GenericGpu
             {
                 _temperature.Value = thermalSettings.Sensor[0].CurrentTemp;
             }
+            else
+            {
+                _temperature.Value = null;
+            }
 
             // 频率
             if (_coreClock != null)
@@ -106,13 +131,24 @@ internal sealed class NvidiaGpu : GenericGpu
             }
 
             // 功率
-            if (_nvmlDevice.HasValue)
+            if (_powerUsage != null)
             {
-                int? power = NvidiaML.NvmlDeviceGetPowerUsage(_nvmlDevice.Value);
-                if (power.HasValue)
+                EnsureNvmlDevice();
+                if (_nvmlDevice.HasValue)
                 {
-                    _powerUsage.Value = power.Value / 1000f;
-                    ActivateSensor(_powerUsage);
+                    int? power = NvidiaML.NvmlDeviceGetPowerUsage(_nvmlDevice.Value);
+                    if (power.HasValue)
+                    {
+                        _powerUsage.Value = power.Value / 1000f;
+                    }
+                    else
+                    {
+                        _powerUsage.Value = null;
+                    }
+                }
+                else
+                {
+                    _powerUsage.Value = null;
                 }
             }
         }
@@ -128,30 +164,45 @@ internal sealed class NvidiaGpu : GenericGpu
         if (NvApi.NvAPI_GPU_GetAllClockFrequencies == null)
             return false;
 
+        if (_workingClockVersion > 0 && TryGetCoreClockVersion(_workingClockVersion, out coreClock))
+            return true;
+
+        _workingClockVersion = 0;
         for (int version = 1; version <= 3; version++)
         {
-            var clockFrequencies = new NvApi.NvGpuClockFrequencies
+            if (TryGetCoreClockVersion(version, out coreClock))
             {
-                Version = (uint)NvApi.MAKE_NVAPI_VERSION<NvApi.NvGpuClockFrequencies>(version),
-                Clocks = new NvApi.NvGpuClockFrequenciesDomain[NvApi.MAX_GPU_PUBLIC_CLOCKS]
-            };
-
-            if (NvApi.NvAPI_GPU_GetAllClockFrequencies(_handle, ref clockFrequencies) != NvApi.NvStatus.OK)
-                continue;
-
-            int graphicsClockIndex = (int)NvApi.NvGpuPublicClockId.Graphics;
-            if (clockFrequencies.Clocks.Length <= graphicsClockIndex)
-                continue;
-
-            var graphicsClock = clockFrequencies.Clocks[graphicsClockIndex];
-            if (!graphicsClock.IsPresent || graphicsClock.Frequency == 0)
-                continue;
-
-            coreClock = graphicsClock.Frequency / 1000f;
-            return true;
+                _workingClockVersion = version;
+                return true;
+            }
         }
 
         return false;
+    }
+
+    private bool TryGetCoreClockVersion(int version, out float coreClock)
+    {
+        coreClock = 0f;
+        Array.Clear(_clockDomainsBuf, 0, _clockDomainsBuf.Length);
+        var clockFrequencies = new NvApi.NvGpuClockFrequencies
+        {
+            Version = (uint)NvApi.MAKE_NVAPI_VERSION<NvApi.NvGpuClockFrequencies>(version),
+            Clocks = _clockDomainsBuf
+        };
+
+        if (NvApi.NvAPI_GPU_GetAllClockFrequencies(_handle, ref clockFrequencies) != NvApi.NvStatus.OK)
+            return false;
+
+        int graphicsClockIndex = (int)NvApi.NvGpuPublicClockId.Graphics;
+        if (clockFrequencies.Clocks == null || clockFrequencies.Clocks.Length <= graphicsClockIndex)
+            return false;
+
+        var graphicsClock = clockFrequencies.Clocks[graphicsClockIndex];
+        if (!graphicsClock.IsPresent || graphicsClock.Frequency == 0)
+            return false;
+
+        coreClock = graphicsClock.Frequency / 1000f;
+        return true;
     }
 
     private static string GetName(NvApi.NvPhysicalGpuHandle handle)

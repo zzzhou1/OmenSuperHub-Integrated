@@ -181,15 +181,21 @@ namespace OmenSuperHub {
         }
       }
 
+      bool onlyOneSelected = selected.Count <= 1;
       for (int i = 0; i < candidateBtns.Count && i < count; i++) {
         var opt = avail[i];
         bool isOn = selected.Contains(opt.Key);
+        bool locked = isOn && onlyOneSelected;
         var b = candidateBtns[i];
-        string wantTip = opt.Name + (isOn ? "（已参与循环切换，点击取消）" : "（未参与，点击加入）");
-        bool dirty = b.Text != opt.Name || b.Active != isOn;
+        string wantTip = locked
+          ? opt.Name + "（至少保留 1 项参与循环切换）"
+          : opt.Name + (isOn ? "（已参与循环切换，点击取消）" : "（未参与，点击加入）");
+        bool dirty = b.Text != opt.Name || b.Active != isOn || b.Enabled == locked;
         if (dirty) {
           b.Text = opt.Name;
           b.Active = isOn;
+          b.Enabled = !locked;
+          b.AccessibleName = locked ? opt.Name + "（至少保留 1 项）" : opt.Name;
           b.Invalidate();
         }
         if (tip.GetToolTip(b) != wantTip) tip.SetToolTip(b, wantTip);

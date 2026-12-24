@@ -3,48 +3,162 @@ using System.Diagnostics;
 using System.Drawing;
 using System.Reflection;
 using System.Windows.Forms;
+using static OmenSuperHub.StudioUi;
 
 namespace OmenSuperHub {
+  // Pure native Win11 Fluent 2 About & Quick-Reference window (zero WebBrowser / MSHTML dependency).
   public partial class HelpForm : Form {
     private static HelpForm _instance;
-    private WebBrowser webBrowser;
+    internal static Func<Tuple<string, string>> LiveHintsProvider;
+
+    private readonly float dpi;
+    private readonly Bitmap brandIcon;
+    private readonly StudioButton githubBtn, closeBtn;
 
     public HelpForm() {
-      TopMost = true;
+      dpi = Dpi();
+      CaptionTheme(this);
       Text = Strings.HelpWindowTitle;
       Icon = Properties.Resources.fan;
-      this.FormClosed += HelpForm_FormClosed;
-
-      // 窗体大小和位置（居中）
-      Rectangle screenBounds = Screen.PrimaryScreen.Bounds;
-      Size = new Size(screenBounds.Width * 3 / 5, screenBounds.Height * 3 / 5);
+      FormBorderStyle = FormBorderStyle.FixedDialog;
+      MaximizeBox = false;
+      MinimizeBox = false;
       StartPosition = FormStartPosition.CenterScreen;
+      AutoScaleMode = AutoScaleMode.None;
+      DoubleBuffered = true;
+      BackColor = Page;
+      ForeColor = Ink;
+      ClientSize = new Size(Px(560), Px(510));
 
-      // 创建 WebBrowser 控件
-      webBrowser = new WebBrowser {
-        Dock = DockStyle.Fill,
-        IsWebBrowserContextMenuEnabled = false,
-        WebBrowserShortcutsEnabled = true,
-        ScriptErrorsSuppressed = true
+      try {
+        int iconPx = Math.Max(36, Px(42));
+        using (var ico = new Icon(Properties.Resources.fan, new Size(iconPx, iconPx)))
+          brandIcon = ico.ToBitmap();
+      } catch { }
+
+      githubBtn = new StudioButton(dpi, L("GitHub 仓库", "GitHub 儲存庫", "GitHub Repo"), "external", () => OpenUrl("https://github.com/zzzhou1/OmenSuperHub-Integrated")) {
+        BackColor = SurfaceAlt
       };
-      webBrowser.Navigating += WebBrowser_Navigating;
-      Controls.Add(webBrowser);
+      githubBtn.SetBounds(Px(24), Px(460), Px(132), Px(BtnHeight));
 
-      LoadHelpContent();
+      var upstreamBtn = new StudioButton(dpi, L("上游项目", "上游專案", "Upstream"), "external", () => OpenUrl("https://github.com/breadeding/OmenSuperHub")) {
+        BackColor = SurfaceAlt
+      };
+      upstreamBtn.SetBounds(Px(166), Px(460), Px(112), Px(BtnHeight));
+
+      closeBtn = new StudioButton(dpi, L("关闭", "關閉", "Close"), null, Close) {
+        Primary = true,
+        BackColor = SurfaceAlt,
+        DialogResult = DialogResult.Cancel
+      };
+      closeBtn.SetBounds(Px(448), Px(460), Px(88), Px(BtnHeight));
+
+      Controls.AddRange(new Control[] { githubBtn, upstreamBtn, closeBtn });
+      CancelButton = closeBtn;
+      AcceptButton = closeBtn;
+
+      ThemeChanged += OnThemeChanged;
+      FormClosed += HelpForm_FormClosed;
     }
 
-    private void WebBrowser_Navigating(object sender, WebBrowserNavigatingEventArgs e) {
-      if (e.Url.Scheme == Uri.UriSchemeHttp || e.Url.Scheme == Uri.UriSchemeHttps) {
-        e.Cancel = true;
-        Process.Start(new ProcessStartInfo(e.Url.ToString()) { UseShellExecute = true });
+    static string L(string sc, string tc, string en) {
+      if (Strings.Current == AppLanguage.English) return en;
+      if (Strings.Current == AppLanguage.TraditionalChinese) return tc;
+      return sc;
+    }
+
+    int Px(int v) => (int)Math.Round(v * dpi);
+
+    void OnThemeChanged() {
+      if (IsDisposed || Disposing) return;
+      ApplyWindowChrome(this);
+      BackColor = Page;
+      ForeColor = Ink;
+      foreach (Control c in Controls) {
+        c.BackColor = SurfaceAlt;
+        c.Invalidate();
       }
+      Invalidate();
     }
 
-    private void LoadHelpContent() {
-      Assembly assembly = Assembly.GetExecutingAssembly();
-      Version version = assembly.GetName().Version;
-      string html = GetHelpHtml(version);
-      webBrowser.DocumentText = html;
+    static void OpenUrl(string url) {
+      try { Process.Start(new ProcessStartInfo(url) { UseShellExecute = true }); }
+      catch { }
+    }
+
+    protected override void OnPaint(PaintEventArgs e) {
+      var g = e.Graphics;
+      using (var bg = new SolidBrush(Page)) g.FillRectangle(bg, ClientRectangle);
+      Begin(g, dpi);
+
+      // Header
+      if (brandIcon != null) {
+        var st = g.Save();
+        g.ResetTransform();
+        g.DrawImageUnscaled(brandIcon, Px(24), Px(22));
+        g.Restore(st);
+      }
+      Label(g, "OSH-Integrated", 76, 18, 280, 30, 20, Ink, true, StringAlignment.Near, "Segoe UI");
+      var asm = Assembly.GetExecutingAssembly();
+      Version ver = asm.GetName().Version;
+      var infoAttr = (AssemblyInformationalVersionAttribute)Attribute.GetCustomAttribute(asm, typeof(AssemblyInformationalVersionAttribute));
+      string infoVer = infoAttr != null && !string.IsNullOrWhiteSpace(infoAttr.InformationalVersion)
+        ? infoAttr.InformationalVersion.Trim() : (ver != null ? ver.ToString() : "dev");
+      string badgeText = $"v{infoVer}  ·  Win11 Fluent 2 x64";
+      float bw = BadgeWidth(g, badgeText, 240);
+      Badge(g, badgeText, 536 - bw, 22, Mint, AccentText, 240);
+      Label(g, L(
+        "纯原生控制中心 · 透明监控浮窗 · 7 天历史 · 独立曲线库",
+        "純原生控制中心 · 透明監控浮窗 · 7 天歷史 · 獨立曲線庫",
+        "Native Control Center · Overlay · 7-Day History · Curve Library"),
+        76, 48, 460, 20, FontSmall, Muted);
+
+      // Card 1: Live Quick Actions (24, 84, 512, 186)
+      FluentCard(g, 24, 84, 512, 186, CardRadius);
+      Label(g, L("快捷操作与当前绑定", "快捷操作與目前綁定", "Quick Actions & Current Bindings"), 42, 98, 300, 24, FontCardTitle, Ink, true);
+
+      Tuple<string, string> hints = null;
+      try { hints = LiveHintsProvider?.Invoke(); } catch { }
+      string scrollStatus = hints?.Item1 ?? L("可在「系统与设置」中开启或关闭", "可在「系統與設定」中開啟或關閉", "Toggle in Settings");
+      string omenStatus = hints?.Item2 ?? L("可在「键位设置」中配置", "可在「鍵位設定」中設定", "Configure in Keys");
+
+      var rows = new (string key, string val)[] {
+        (L("托盘左键 / 中键", "托盤左鍵 / 中鍵", "Tray Left / Mid"), L("左键打开控制中心 · 中键快速显示 / 隐藏浮窗", "左鍵開啟控制中心 · 中鍵快速顯示 / 隱藏浮窗", "Left: Control Center · Middle: Toggle Overlay")),
+        (L("托盘滚轮切档", "托盤滾輪切檔", "Tray Scroll"), scrollStatus),
+        (L("OMEN 物理键", "OMEN 實體鍵", "OMEN Key"), omenStatus),
+        (L("控制中心快捷键", "控制中心快速鍵", "Center Hotkeys"), L("Ctrl+1..6 切页 · Ctrl+H 历史 · F5 刷新 · Esc 关闭", "Ctrl+1..6 切頁 · Ctrl+H 歷史 · F5 重新整理 · Esc 關閉", "Ctrl+1..6 Tabs · Ctrl+H History · F5 Refresh · Esc Close")),
+        (L("曲线编辑器", "曲線編輯器", "Curve Editor"), L("拖动调速 · 双击节点精确输入 · Ctrl+Z/Y 撤销重做", "拖曳調速 · 雙擊節點精確輸入 · Ctrl+Z/Y 復原重做", "Drag points · Double-click edit · Ctrl+Z/Y Undo/Redo"))
+      };
+      for (int i = 0; i < rows.Length; i++) {
+        float ry = 130 + i * 26;
+        Label(g, rows[i].key, 42, ry, 126, 22, FontCaption, Soft);
+        Label(g, rows[i].val, 172, ry, 346, 22, FontCaption, Ink);
+      }
+
+      // Card 2: Tips & Safety (24, 284, 512, 148)
+      FluentCard(g, 24, 284, 512, 148, CardRadius);
+      Label(g, L("使用提示与安全说明", "使用提示與安全說明", "Tips & Safety Notes"), 42, 298, 260, 24, FontCardTitle, Ink, true);
+      var notes = new[] {
+        L("•  CPU 温度与功耗依赖 PawnIO 驱动；请关闭 OGH 后台避免控扇冲突。",
+          "•  CPU 溫度與功耗依賴 PawnIO 驅動；請關閉 OGH 背景服務避免控扇衝突。",
+          "•  CPU telemetry requires PawnIO; stop OGH services to avoid fan conflicts."),
+        L("•  高级专家项（DB 解锁、ICCMax、超频/锁频、WMI 灯控）保留在托盘右键。",
+          "•  進階專家項（DB 解鎖、ICCMax、超頻/鎖頻、WMI 燈控）保留在托盤右鍵。",
+          "•  Expert options (DB unlock, ICCMax, OC/clock lock, WMI RGB) stay in tray menu."),
+        L("•  Preview 版本为纯只读模拟，不会修改注册表、硬件状态或全局热键。",
+          "•  Preview 版本為純唯讀模擬，不會修改登錄檔、硬體狀態或全域快速鍵。",
+          "•  Preview mode is strictly read-only: no registry, hardware, or hotkey writes."),
+        L("•  基于 breadeding/OmenSuperHub 衍生改造，遵循 GNU GPL v3.0 协议开源。",
+          "•  基於 breadeding/OmenSuperHub 衍生改造，遵循 GNU GPL v3.0 協議開源。",
+          "•  Derived from breadeding/OmenSuperHub under the GNU GPL v3.0 license.")
+      };
+      for (int i = 0; i < notes.Length; i++) {
+        Label(g, notes[i], 42, 330 + i * 24, 476, 22, FontCaption, Muted);
+      }
+
+      // Footer bar
+      using (var fb = new SolidBrush(SurfaceAlt)) g.FillRectangle(fb, 0, 446, 560, 64);
+      using (var pen = new Pen(Divider, Hair(g))) g.DrawLine(pen, 0, 446, 560, 446);
     }
 
     public static HelpForm Instance {
@@ -57,289 +171,9 @@ namespace OmenSuperHub {
     }
 
     private void HelpForm_FormClosed(object sender, FormClosedEventArgs e) {
-      try {
-        webBrowser?.Stop();
-      } catch { }
-
-      webBrowser = null;
-      _instance = null;
-    }
-
-    // ─────────────────────────────────────────────────────────────────
-    // 入口方法：根据当前语言返回完整 HTML
-    // ─────────────────────────────────────────────────────────────────
-    private static string GetHelpHtml(Version version) {
-      string content;
-      switch (Strings.Current) {
-        case AppLanguage.TraditionalChinese:
-          content = GetHelpHtml_TW(version);
-          break;
-        case AppLanguage.English:
-          content = GetHelpHtml_EN(version);
-          break;
-        default:
-          content = GetHelpHtml_ZH(version);
-          break;
-      }
-
-      return $@"<!DOCTYPE html>
-<html>
-<head>
-<meta charset='utf-8'>
-<style>
-    body {{
-        font-family: 'Segoe UI', 'Segoe UI Emoji', 'Microsoft YaHei UI', sans-serif;
-        font-size: 12pt;
-        line-height: 1.5;
-        margin: 16px;
-        color: #1e1e1e;
-        background-color: #fefefe;
-    }}
-    h1 {{
-        font-size: 1.6em;
-        margin-top: 0;
-        color: #2c3e50;
-    }}
-    h2 {{
-        font-size: 1.3em;
-        margin-top: 0.2em;
-        margin-bottom: 0.4em;
-        color: #2980b9;
-        border-left: 5px solid #2980b9;
-        padding-left: 12px;
-    }}
-    .update-list {{
-        padding: 0 16px;
-    }}
-    .update-list p {{
-        font-size: 1.1em;
-        margin-top: 0.4em;
-        margin-bottom: 0.2em;
-    }}
-    .update-list li {{
-        list-style: none;
-        line-height: 1.8;
-        padding-left: 10px;
-    }}
-    a {{
-        color: #3498db;
-        text-decoration: none;
-    }}
-    a:hover {{
-        text-decoration: underline;
-    }}
-    hr {{
-        margin: 20px 0;
-        border: none;
-        border-top: 1px solid #ddd;
-    }}
-</style>
-</head>
-<body>
-{content}
-</body>
-</html>";
-    }
-
-    // 简体中文 HTML 内容
-    private static string GetHelpHtml_ZH(Version version) {
-      return $@"
-<h2>📦 OmenSuperHub v{version} 更新说明</h2>
-<div class='update-list'>
-<p><strong>新增：</strong></p>
-<li>✨ 新增CPU/GPU频率监控<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>优化：</strong></p>
-<li>⚡ 优化浮窗显示自适应宽度<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>修复：</strong></p>
-<li>🐛 UMA模式未正确识别显卡是否存在</li>
-<li>🐛 仅使用滚轮调整滑块时不生效/不勾选的问题</li>
-</div>
-
-<p>本项目已开源至 Github：<a href='https://github.com/breadeding/OmenSuperHub'>https://github.com/breadeding/OmenSuperHub</a></p>
-
-<hr/>
-
-<h2>一. “风扇配置”菜单说明</h2>
-<p>(1) 本程序支持安静、降温和自定义三种温度-转速配置。安静模式加载 ""silent.txt""，降温模式加载 ""cool.txt""；左键点击自定义会应用 ""custom.txt""，右键点击则打开 CPU/GPU 曲线编辑器；若应用时文件不存在，会先复制 ""cool.txt""；</p>
-<p>(2) 自定义曲线中左键增加节点、拖动调整节点、右键删除节点；“保存”只写入文件，“保存并应用”会写入并立即切换到自定义曲线，“加载”可将其他 txt 配置载入编辑器；程序会自动进行线性插值，精度为1℃；</p>
-<p>(3) 读取到温度变化后程序将立即设置对应的转速，“实时”，“高”，“中”和“低”分别能以从无到高的强度对温度进行平滑处理。</p>
-
-<h2>二. “风扇控制”菜单说明</h2>
-<p>(1) 选择“自动”则程序会根据风扇配置和当前温度自动设定风扇转速；</p>
-<p>(2) “最大风扇”为BIOS控制，不一定是最大转速；</p>
-<p>(3) 选择固定转速时，OSH将在CPU温度高于（平台最高温度-2）℃时弹出通知警告并转为自动风扇模式；</p>
-<p>(4) 暗9笔记本转速范围0-6400，但只有BIOS设置中关闭了风扇始终启动才能低于2000转。</p>
-
-<h2>三. “性能控制”菜单说明</h2>
-<p>(1) 图形模式等同于BIOS设置中的冷切换，热切换即NVIDIA Advanced Optimus；</p>
-<p>(2) PPab条件（Tpp）增加在CPU和GPU之间分配的总功率，为NVIDIA® Dynamic Boost提供更大的功率容量；</p>
-<p>(3) IccMax是CPU的最大电流限值；</p>
-<p>(4) AC Load Line通过调整CPU电压补偿负载下的电压降；</p>
-<p>(5) 显卡功耗=BTGP+CTGP+DB/Ppab，开启CTGP和DB才能获得最大GPU性能；</p>
-<p>(6) DB版本指设备管理器-NVIDIA Platform Controllers and Framework的驱动版本，解锁版本使用31.0.15.3730；</p>
-<p>(7) 点击“解锁版本”，程序会删除解锁版本之外的DB驱动并自动启用再禁用驱动完成解锁；</p>
-<p>(8) 系统重启后解锁会失效，使用解锁功能最好打开OSH开机自启；</p>
-<p>(9) 如果出现提示GPU功耗异常无法解锁，请尝试重新解锁；</p>
-<p>(10) 修改CPU功率会同时修改PL1与PL2；</p>
-<p>(11) 修改GPU频率限制能实现限制不同级别的功耗，注意该功能不是超频功能。</p>
-
-<h2>四. “硬件监控”菜单说明</h2>
-<p>(1) 可选择开启或关闭对应的监控信息，注意如果使用混合模式，在不使用GPU时应关闭GPU监控，否则可能会导致功耗增加。</p>
-
-<h2>五. “浮窗显示”菜单说明</h2>
-<p>(1) 开启后，屏幕上方将覆盖硬件监控信息，1秒刷新一次。</p>
-
-<h2>六. “Omen键”菜单说明</h2>
-<p>(1) 若选择“默认”，Omen键绑定的事件为任务计划程序的“Omen Key”任务；</p>
-<p>(2) 若选择“切换浮窗显示”，Omen键绑定的事件为切换浮窗显示；</p>
-<p>(3) 若选择“切换预设”，Omen键绑定的事件为在候选预设之间循环切换；</p>
-<p>(4) 若选择“打开应用”，Omen键绑定的事件为打开选择的应用；</p>
-<p>(5) 注意，Omen键功能可能与某些hp服务有关；</p>
-<p>(6) 若选择“取消绑定”，Omen键将无效。</p>
-
-<h2>七. “其他设置”菜单说明</h2>
-<p>(1) “原版”图标为程序自带图标；</p>
-<p>(2) “自定义图标”需要在程序所在文件夹存放custom.ico图标文件；</p>
-<p>(3) “动态图标”会以当前CPU温度（若无CPU温度则为GPU温度）作为图标，1秒刷新一次；</p>
-<p>(4) “数据本地化”开启后会将CPU、GPU温度数据及风扇转速以Txt文本保存到本地；</p>
-<p>(5) 设置开机自启后，程序会自动创建任务计划程序实现开机自启；</p>
-<p>(6) 关闭开机自启后，程序会清除任务计划程序；</p>
-<p>(7) “语言”菜单可切换简体中文、繁体中文和英语，重启后完全生效。</p>
-";
-    }
-
-    // 繁体中文 HTML 内容
-    private static string GetHelpHtml_TW(Version version) {
-      return $@"
-<h2>📦 OmenSuperHub v{version} 更新說明</h2>
-<div class='update-list'>
-<p><strong>新增：</strong></p>
-<li>✨ 新增CPU/GPU頻率監控<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>優化：</strong></p>
-<li>⚡ 最佳化浮窗顯示自適應寬度<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>修復：</strong></p>
-<li>🐛 UMA模式未正確辨識顯示卡是否存在</li>
-<li>🐛 僅使用滾輪調整滑桿時不生效/不勾選的問題</li>
-</div>
-
-<p>本專案已開源至 Github：<a href='https://github.com/breadeding/OmenSuperHub'>https://github.com/breadeding/OmenSuperHub</a></p>
-
-<hr/>
-
-<h2>一. 「風扇配置」選單說明</h2>
-<p>(1) 本程式支援安靜、降溫和自訂三種溫度-轉速設定。安靜模式載入 ""silent.txt""，降溫模式載入 ""cool.txt""；左鍵點擊自訂會套用 ""custom.txt""，右鍵點擊則開啟 CPU/GPU 曲線編輯器；若套用時檔案不存在，會先複製 ""cool.txt""；</p>
-<p>(2) 自訂曲線中左鍵新增節點、拖曳調整節點、右鍵刪除節點；「儲存」只寫入檔案，「儲存並套用」會寫入並立即切換至自訂曲線，「載入」可將其他 txt 設定載入編輯器；程式會自動進行線性插值，精度為1℃；</p>
-<p>(3) 讀取到溫度變化後程式將立即設定對應轉速，「即時」、「高」、「中」、「低」分別以從無到高的強度對溫度進行平滑處理。</p>
-
-<h2>二. 「風扇控制」選單說明</h2>
-<p>(1) 選擇「自動」則程式會根據風扇配置和當前溫度自動設定風扇轉速；</p>
-<p>(2) 「最大風扇」為BIOS控制，不一定是最大轉速；</p>
-<p>(3) 選擇固定轉速時，OSH將在CPU溫度高於（平台最高溫度-2）℃時彈出通知警告並轉為自動風扇模式；</p>
-<p>(4) 暗9筆電轉速範圍0-6400，但只有BIOS設定中關閉風扇始終啟動才能低於2000轉。</p>
-
-<h2>三. 「效能控制」選單說明</h2>
-<p>(1) 圖形模式等同於BIOS設定中的冷切換，熱切換即NVIDIA Advanced Optimus；</p>
-<p>(2) PPab條件（Tpp）增加在CPU和GPU之間分配的總功率，為NVIDIA® Dynamic Boost提供更大的功率容量；</p>
-<p>(3) IccMax是CPU的最大電流限值；</p>
-<p>(4) AC Load Line透過調整CPU電壓補償負載下的電壓降；</p>
-<p>(5) 顯示卡功耗=BTGP+CTGP+DB/Ppab，開啟CTGP和DB才能獲得最大GPU效能；</p>
-<p>(6) DB版本指設備管理員-NVIDIA Platform Controllers and Framework的驅動版本，解鎖版本使用31.0.15.3730；</p>
-<p>(7) 點擊「解鎖版本」，程式會刪除解鎖版本之外的DB驅動並自動啟用再禁用驅動完成解鎖；</p>
-<p>(8) 系統重啟後解鎖會失效，使用解鎖功能最好開啟OSH開機自啟；</p>
-<p>(9) 若出現GPU功耗異常無法解鎖，請嘗試重新解鎖；</p>
-<p>(10) 修改CPU功率會同時修改PL1與PL2；</p>
-<p>(11) 修改GPU頻率限制能限制不同級別的功耗，注意該功能不是超頻功能。</p>
-
-<h2>四. 「硬體監控」選單說明</h2>
-<p>(1) 可選擇開啟或關閉對應的監控訊息，注意如果使用混合模式，在不使用GPU時應關閉GPU監控，否則可能會導致功耗增加。</p>
-
-<h2>五. 「浮窗顯示」選單說明</h2>
-<p>(1) 開啟後，螢幕上方將覆蓋硬體監控資訊，1秒更新一次。</p>
-
-<h2>六. 「Omen鍵」選單說明</h2>
-<p>(1) 若選擇「預設」，Omen鍵綁定事件為任務排程的「Omen Key」任務；</p>
-<p>(2) 若選擇「切換浮窗顯示」，Omen鍵綁定事件為切換浮窗顯示；</p>
-<p>(3) 若選擇“切換預設”，Omen鍵綁定的事件為在候選預設之間循環切換；</p>
-<p>(4) 若選擇“開啟應用”，Omen鍵綁定的事件為開啟選擇的應用；</p>
-<p>(5) 注意，Omen鍵功能可能與某些hp服務有關；</p>
-<p>(6) 若選擇「取消綁定」，Omen鍵將無效。</p>
-
-<h2>七. 「其他設定」選單說明</h2>
-<p>(1) 「原版」圖示為程式自帶圖示；</p>
-<p>(2) 「自訂圖示」需要在程式所在資料夾存放custom.ico圖示檔案；</p>
-<p>(3) 「動態圖示」以當前CPU溫度（若無CPU溫度則為GPU溫度）作為圖示，1秒更新一次；</p>
-<p>(4) 「資料本地化」開啟後會將CPU、GPU溫度及風扇轉速以Txt文字儲存到本地；</p>
-<p>(5) 設定開機自啟後，程式會自動建立任務排程實現開機自啟；</p>
-<p>(6) 關閉開機自啟後，程式會清除任務排程；</p>
-<p>(7) 「語言」選單可切換簡體中文、繁體中文和英文，重啟後完全生效。</p>
-";
-    }
-
-    // 英文 HTML 内容
-    private static string GetHelpHtml_EN(Version version) {
-      return $@"
-<h2>📦 OmenSuperHub v{version} Changelog</h2>
-<div class='update-list'>
-<p><strong>New Features:</strong></p>
-<li>✨ Added CPU/GPU frequency monitoring<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>Improvements:</strong></p>
-<li>⚡ Optimize the adaptive width of floating window display<a href='https://github.com/breadeding/OmenSuperHub/pull/76'> (#76, Helloqiyuan)</a></li>
-<p><strong>Fixes:</strong></p>
-<li>🐛 UMA mode failed to correctly detect the presence of a graphics card</li>
-<li>🐛 Issue where using only the mouse wheel to adjust the slider had no effect or failed to toggle the checkbox</li>
-</div>
-
-<p>This project is open-source on Github: <a href='https://github.com/breadeding/OmenSuperHub'>https://github.com/breadeding/OmenSuperHub</a></p>
-
-<hr/>
-
-<h2>1. Fan Config menu</h2>
-<p>(1) Three fan profiles are supported. Silent loads ""silent.txt"" and Cool loads ""cool.txt"". Left-click Custom to apply ""custom.txt""; right-click it to open the CPU/GPU curve editor. If custom.txt is missing when applied, cool.txt is copied first;</p>
-<p>(2) In the custom editor, left-click to add a point, drag to adjust it, and right-click to delete it. Save only writes the file; Save & Apply writes it and switches to the custom curve immediately. Load imports another txt profile. Curves use linear interpolation at 1°C precision;</p>
-<p>(3) Realtime / High / Medium / Low response modes apply increasing temperature smoothing.</p>
-
-<h2>2. Fan Control menu</h2>
-<p>(1) Auto: OSH sets fan speed based on the fan profile and current temperature (higher of CPU/GPU lookup);</p>
-<p>(2) Max Fan: BIOS-controlled; not necessarily the highest RPM;</p>
-<p>(3) Fixed RPM: if CPU temperature exceeds (platform max − 2)°C, OSH shows a balloon warning and switches to Auto;</p>
-<p>(4) OMEN 16 2023 range: 0–6400 RPM. Below 2000 RPM requires 'Always on' fan option disabled in BIOS.</p>
-
-<h2>3. Performance menu</h2>
-<p>(1) Graphics mode is equivalent to cold switching in BIOS settings, while hot switching is NVIDIA Advanced Optimus;</p>
-<p>(2) PPab (Tpp): increases total power budget between CPU and GPU for NVIDIA® Dynamic Boost;</p>
-<p>(3) IccMax: maximum CPU current limit for the voltage regulator;</p>
-<p>(4) AC Load Line: load-line calibration adjusts CPU voltage to compensate voltage droop;</p>
-<p>(5) GPU TDP = BTGP + CTGP + DB/Ppab. Enable CTGP and DB for maximum GPU performance;</p>
-<p>(6) DB version refers to the driver under Device Manager → Software Devices → NVIDIA Platform Controllers. Unlocked version uses 31.0.15.3730;</p>
-<p>(7) Clicking Unlocked removes other DB drivers and toggles enable/disable to lock the current power state (40-series or older only);</p>
-<p>(8) The unlock resets on reboot — enable autostart if you use this feature;</p>
-<p>(9) If the GPU power limit anomaly message appears, retry the unlock;</p>
-<p>(10) CPU power changes set both PL1 and PL2;</p>
-<p>(11) GPU clock limit reduces max GPU frequency (not overclocking).</p>
-
-<h2>4. HW Monitor menu</h2>
-<p>(1) You can choose to enable or disable the corresponding monitoring information. Note that if you are using hybrid mode, you should disable GPU monitoring when the GPU is not in use; otherwise, power consumption may increase.</p>
-
-<h2>5. Overlay menu</h2>
-<p>(1) Shows hardware info at the top of the screen, refreshed every second.</p>
-
-<h2>6. Omen Key menu</h2>
-<p>(1) Default: binds the Omen Key to the Task Scheduler 'Omen Key' task;</p>
-<p>(2) Toggle Overlay: pressing the Omen Key toggles the overlay;</p>
-<p>(3) Switch Preset: pressing the Omen Key cycles through the preset options;</p>
-<p>(4) Open App: pressing the Omen Key opens the selected application;</p>
-<p>(5) Note: Omen Key may depend on certain HP services;</p>
-<p>(6) Unbound: the Omen Key has no action.</p>
-
-<h2>7. Settings menu</h2>
-<p>(1) Default icon: built-in icon;</p>
-<p>(2) Custom icon: place custom.ico in the program folder;</p>
-<p>(3) Dynamic icon: shows current CPU (or GPU) temperature, refreshed every second;</p>
-<p>(4) Data Localize: saves CPU/GPU temp and fan RPM to local .txt files (useful for Macro Deck);</p>
-<p>(5) Autostart: creates a Task Scheduler entry to launch OSH at boot;</p>
-<p>(6) Disable autostart: removes the Task Scheduler entry;</p>
-<p>(7) Language: switch between Simplified Chinese, Traditional Chinese, and English. Restart to fully apply.</p>
-";
+      ThemeChanged -= OnThemeChanged;
+      brandIcon?.Dispose();
+      if (ReferenceEquals(_instance, this)) _instance = null;
     }
   }
 }

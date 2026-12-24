@@ -36,9 +36,9 @@ namespace OmenSuperHub {
       BackColor = Page; ForeColor = Ink; DoubleBuffered = true;
       Text = trial ? "浮窗外观 · 仅试用" : "浮窗外观";
       Icon = Properties.Resources.fan;
-      Font = body = new Font("Microsoft YaHei UI", 9.5f);
-      strong = new Font(body,FontStyle.Bold);
-      title = new Font(body.FontFamily,18,FontStyle.Bold);
+      Font = body = StudioUi.MakeUiFont(StudioUi.FontBody, dpi);
+      strong = StudioUi.MakeUiFont(StudioUi.FontBody, dpi, true);
+      title = StudioUi.MakeUiFont(StudioUi.FontTitle, dpi, true);
       selected = Array.IndexOf(MonitorOverlay.Styles,MonitorOverlay.NormalizeStyle(key));
       int previewWidth = Math.Max(Px(388), (int)Math.Ceiling(270 * zoom) + Px(32));
       previewLeft = Px(164);

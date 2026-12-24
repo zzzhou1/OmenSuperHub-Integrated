@@ -3,6 +3,13 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 
 namespace OmenSuperHub {
+  internal enum GpuTelemetryState {
+    Unknown = 0,
+    Active = 1,
+    Sleeping = 2,
+    Disabled = 3
+  }
+
   // Construct once per sample. Published instances are shared, never edited.
   internal sealed class MonitorSample {
     internal double? CpuTemp, GpuTemp, CpuPower, GpuPower, FanRpm, CpuClock, GpuClock;
@@ -10,6 +17,8 @@ namespace OmenSuperHub {
     internal int? Ram;
     internal double Ts;
     internal string Preset;
+    internal bool HasHardwareFrame;
+    internal GpuTelemetryState GpuState;
 
     internal static double Now { get { return DateTimeOffset.UtcNow.ToUnixTimeMilliseconds() / 1000.0; } }
 
@@ -22,6 +31,7 @@ namespace OmenSuperHub {
       internal static readonly Frame Empty = new Frame();
       internal double? Cpu, Gpu, CpuW, GpuW, CpuMHz, GpuMHz;
       internal bool GotGpu;
+      internal GpuTelemetryState GpuState;
       internal long Received;
       static double? Read(string s, int max) {
         double n;
@@ -29,18 +39,37 @@ namespace OmenSuperHub {
           ? Positive(n, max) : null;
       }
 
+      static bool TryParseGpuState(string s, out GpuTelemetryState state) {
+        state = GpuTelemetryState.Unknown;
+        if (s == null || s.Length != 1) return false;
+        switch (s[0]) {
+          case '0': state = GpuTelemetryState.Unknown; return true;
+          case '1': state = GpuTelemetryState.Active; return true;
+          case '2': state = GpuTelemetryState.Sleeping; return true;
+          case '3': state = GpuTelemetryState.Disabled; return true;
+          default: return false;
+        }
+      }
+
       internal static Frame Parse(string[] fields, long ticks) {
-        if (fields == null || (fields.Length != 5 && fields.Length != 7)
+        if (fields == null || (fields.Length != 5 && fields.Length != 7 && fields.Length != 8)
             || (fields[4] != "0" && fields[4] != "1")) return null;
+        bool gotGpu = fields[4] == "1";
+        GpuTelemetryState gpuState = gotGpu ? GpuTelemetryState.Active : GpuTelemetryState.Unknown;
+        if (fields.Length == 8 && !TryParseGpuState(fields[7], out gpuState)) return null;
         var f = new Frame {
           Cpu = Read(fields[0], 125), CpuW = Read(fields[1], 400),
-          Gpu = Read(fields[2], 125), GpuW = fields[4] == "1" ? Read(fields[3], 400) : null,
-          GotGpu = fields[4] == "1",
-          CpuMHz = fields.Length == 7 ? Read(fields[5], 10000) : null,
-          GpuMHz = fields.Length == 7 ? Read(fields[6], 10000) : null,
+          Gpu = Read(fields[2], 125), GpuW = gotGpu ? Read(fields[3], 400) : null,
+          GotGpu = gotGpu,
+          GpuState = gpuState,
+          CpuMHz = fields.Length >= 7 ? Read(fields[5], 10000) : null,
+          GpuMHz = fields.Length >= 7 ? Read(fields[6], 10000) : null,
           Received = ticks
         };
-        return f.Cpu == null && f.Gpu == null && f.CpuW == null && f.GpuW == null ? null : f;
+        if (f.Cpu == null && f.Gpu == null && f.CpuW == null && f.GpuW == null
+            && f.GpuState != GpuTelemetryState.Sleeping && f.GpuState != GpuTelemetryState.Disabled)
+          return null;
+        return f;
       }
 
       internal static Frame ParseLine(string line, long ticks) {
@@ -56,22 +85,41 @@ namespace OmenSuperHub {
         char gFlag = line[c3 + 1];
         if (gFlag != '0' && gFlag != '1') return null;
 
-        int c5 = -1;
+        int c5 = -1, c6 = -1;
+        GpuTelemetryState gpuState = gFlag == '1' ? GpuTelemetryState.Active : GpuTelemetryState.Unknown;
         if (c4 >= 0) {
           c5 = line.IndexOf(';', c4 + 1);
-          if (c5 < 0 || line.IndexOf(';', c5 + 1) >= 0) return null;
+          if (c5 < 0) return null;
+          c6 = line.IndexOf(';', c5 + 1);
+          if (c6 >= 0) {
+            if (line.IndexOf(';', c6 + 1) >= 0) return null;
+            int sLen = len - (c6 + 1);
+            if (sLen != 1) return null;
+            switch (line[c6 + 1]) {
+              case '0': gpuState = GpuTelemetryState.Unknown; break;
+              case '1': gpuState = GpuTelemetryState.Active; break;
+              case '2': gpuState = GpuTelemetryState.Sleeping; break;
+              case '3': gpuState = GpuTelemetryState.Disabled; break;
+              default: return null;
+            }
+          }
         }
+        int gpuClockEnd = c6 >= 0 ? c6 : len;
         var f = new Frame {
           Cpu = ReadSlice(line, 0, c0, 125),
           CpuW = ReadSlice(line, c0 + 1, c1 - c0 - 1, 400),
           Gpu = ReadSlice(line, c1 + 1, c2 - c1 - 1, 125),
           GpuW = gFlag == '1' ? ReadSlice(line, c2 + 1, c3 - c2 - 1, 400) : null,
           GotGpu = gFlag == '1',
+          GpuState = gpuState,
           CpuMHz = c4 >= 0 ? ReadSlice(line, c4 + 1, c5 - c4 - 1, 10000) : null,
-          GpuMHz = c4 >= 0 ? ReadSlice(line, c5 + 1, len - c5 - 1, 10000) : null,
+          GpuMHz = c4 >= 0 ? ReadSlice(line, c5 + 1, gpuClockEnd - c5 - 1, 10000) : null,
           Received = ticks
         };
-        return f.Cpu == null && f.Gpu == null && f.CpuW == null && f.GpuW == null ? null : f;
+        if (f.Cpu == null && f.Gpu == null && f.CpuW == null && f.GpuW == null
+            && f.GpuState != GpuTelemetryState.Sleeping && f.GpuState != GpuTelemetryState.Disabled)
+          return null;
+        return f;
       }
 
       static double? ReadSlice(string s, int start, int count, int max) {
@@ -117,18 +165,24 @@ namespace OmenSuperHub {
     internal static MonitorSample Create(Frame frame, long ticks, string preset,
         bool cpu, bool gpu, double? displayCpu, double? displayGpu, double? fan,
         Func<double?> fallback, int? ram) {
-      if (frame == null || ticks - frame.Received > 5000) frame = Frame.Empty;
-      var s = new MonitorSample { Ts = Now, Preset = preset, Ram = ram, FanRpm = fan };
-      if (cpu) {
+      bool fresh = frame != null && ticks - frame.Received <= 5000;
+      if (!fresh) frame = Frame.Empty;
+      var gpuState = !gpu ? GpuTelemetryState.Disabled : (fresh ? frame.GpuState : GpuTelemetryState.Unknown);
+      var s = new MonitorSample {
+        Ts = Now, Preset = preset, Ram = ram, FanRpm = fan,
+        HasHardwareFrame = fresh, GpuState = gpuState
+      };
+      if (cpu && fresh) {
         s.RawCpuTemp = frame.Cpu;
         if (frame.Cpu.HasValue) s.CpuTemp = Math.Round(displayCpu ?? frame.Cpu.Value);
         s.CpuPower = frame.CpuW;
         s.CpuClock = frame.CpuMHz;
       }
-      if (gpu) {
+      if (gpu && fresh && gpuState != GpuTelemetryState.Sleeping && gpuState != GpuTelemetryState.Disabled) {
         s.RawGpuTemp = frame.Gpu;
         if (frame.Gpu.HasValue) s.GpuTemp = Math.Round(displayGpu ?? frame.Gpu.Value);
-        s.GpuPower = frame.GpuW ?? fallback?.Invoke();
+        bool allowNvmlFallback = gpuState == GpuTelemetryState.Active || frame.Gpu.HasValue;
+        s.GpuPower = frame.GpuW ?? (allowNvmlFallback ? fallback?.Invoke() : null);
         s.GpuClock = frame.GpuMHz;
       }
       return s;
@@ -141,9 +195,22 @@ namespace OmenSuperHub {
     }
     [DllImport("kernel32.dll")]
     static extern bool GlobalMemoryStatusEx(ref MemoryStatus data);
+    // No static field initializers on MonitorSample (keeps zero .cctor for reflection Activator.CreateInstance compatibility).
+    static double cachedTotalMemGb;
     internal static int? MemoryLoad() {
       var data = new MemoryStatus { Length = MemoryStatusSize };
       return GlobalMemoryStatusEx(ref data) ? (int?)data.Load : null;
+    }
+    internal static double? TotalMemoryGb() {
+      double cached = System.Threading.Volatile.Read(ref cachedTotalMemGb);
+      if (cached > 0) return cached;
+      var data = new MemoryStatus { Length = MemoryStatusSize };
+      if (GlobalMemoryStatusEx(ref data) && data.TotalPhys > 0) {
+        double gb = data.TotalPhys / (1024.0 * 1024.0 * 1024.0);
+        System.Threading.Volatile.Write(ref cachedTotalMemGb, gb);
+        return gb;
+      }
+      return null;
     }
   }
 

@@ -22,6 +22,12 @@ public abstract class GenericGpu : Hardware
     /// </summary>
     public abstract string DeviceId { get; }
 
+    /// <summary>
+    /// Power state reported by driver without waking sleeping GPUs:
+    /// 0 = Unknown, 1 = Active, 2 = Sleeping.
+    /// </summary>
+    public virtual int PowerStateCode => 1;
+
     public override void Close()
     {
         base.Close();

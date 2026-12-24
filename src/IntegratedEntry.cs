@@ -77,12 +77,20 @@ namespace OmenSuperHub {
       return Path.Combine(dir, "OmenMonitor");
     }
 
+    static int cachedInteractiveSession = -1;
+
     internal static bool IsInteractiveSession() {
-      if (!Environment.UserInteractive) return false;
-      try {
-        using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
-          return id != null && !id.IsSystem;
-      } catch { return false; }
+      int cached = System.Threading.Volatile.Read(ref cachedInteractiveSession);
+      if (cached >= 0) return cached == 1;
+      bool result = false;
+      if (Environment.UserInteractive) {
+        try {
+          using (var id = System.Security.Principal.WindowsIdentity.GetCurrent())
+            result = id != null && !id.IsSystem;
+        } catch { result = false; }
+      }
+      System.Threading.Volatile.Write(ref cachedInteractiveSession, result ? 1 : 0);
+      return result;
     }
 
     [STAThread]

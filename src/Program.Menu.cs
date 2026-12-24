@@ -49,20 +49,12 @@ namespace OmenSuperHub {
       }
 
       switch (customIcon) {
-        case "original": trayIcon.Icon = Properties.Resources.smallfan; break;
+        case "original": SetTrayIconOwned(Properties.Resources.smallfan, owned: false); break;
         case "custom": SetCustomIcon(); break;
         case "dynamic": UpdateDynamicIcon(); break;
       }
 
       BuildTrayMenu(trayIcon.ContextMenuStrip);
-      // 延迟安装低级鼠标钩子，避免 SetWindowsHookEx 在启动时造成鼠标卡顿
-      var hookDelayTimer = new System.Windows.Forms.Timer { Interval = 10 };
-      hookDelayTimer.Tick += (s, e) => {
-        hookDelayTimer.Stop();
-        hookDelayTimer.Dispose();
-        InstallTrayScrollHook();
-      };
-      hookDelayTimer.Start();
 
       // Initialize tooltip update timer
       tooltipUpdateTimer = new System.Timers.Timer(1000); // Set interval to 1 second (low, default)
@@ -71,11 +63,23 @@ namespace OmenSuperHub {
       tooltipUpdateTimer.Start();
     }
 
-    static void BuildTrayMenu(ContextMenuStrip menu) {
-      menu.Items.Clear();
+    static System.ComponentModel.CancelEventHandler trayMenuOpeningHandler;
+    static ToolStripDropDownClosingEventHandler trayMenuKeepOpenHandler;
+    static CancellationTokenSource trayGpuAppsCts;
+    static int trayGpuAppsVer;
 
+    static void BuildTrayMenu(ContextMenuStrip menu) {
+      if (trayMenuOpeningHandler != null) { menu.Opening -= trayMenuOpeningHandler; trayMenuOpeningHandler = null; }
+      if (trayMenuKeepOpenHandler != null) { menu.Closing -= trayMenuKeepOpenHandler; trayMenuKeepOpenHandler = null; }
       menu.Closing -= TrayMenu_Closing;
       menu.Closing += TrayMenu_Closing;
+
+      var oldItems = new ToolStripItem[menu.Items.Count];
+      menu.Items.CopyTo(oldItems, 0);
+      menu.Items.Clear();
+      foreach (var old in oldItems) {
+        try { old.Dispose(); } catch { }
+      }
 
       ToolStripMenuItem sysInfoMenu = new ToolStripMenuItem(Strings.SysInfo);
       sysInfoMenu.DropDownItems.Add(new ToolStripMenuItem($"{Strings.SysModelName}: {deviceDisplayName}") { Enabled = false });
@@ -256,9 +260,21 @@ namespace OmenSuperHub {
         fanConfigMenu.DropDownItems.Add(item);
         return item;
       }
-      AddFanModeItem(Strings.FanSilentMode, "silent", Strings.FanSilentTooltip, () => ApplyFanTableShared("silent").Ok);
-      AddFanModeItem(Strings.FanCoolMode, "cool", Strings.FanCoolTooltip, () => ApplyFanTableShared("cool").Ok);
-      AddFanModeItem(Strings.FanCustomMode, "custom", Strings.FanCustomTooltip, () => ApplyFanTableShared("custom").Ok);
+      AddFanModeItem(Strings.FanSilentMode, "silent", Strings.FanSilentTooltip, () => {
+        var r = ApplyFanTableShared("silent");
+        if (!r.Ok) StudioDialog.Show(DialogOwner, r.Message ?? Strings.FanCurveLoadFailed, Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return r.Ok;
+      });
+      AddFanModeItem(Strings.FanCoolMode, "cool", Strings.FanCoolTooltip, () => {
+        var r = ApplyFanTableShared("cool");
+        if (!r.Ok) StudioDialog.Show(DialogOwner, r.Message ?? Strings.FanCurveLoadFailed, Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return r.Ok;
+      });
+      AddFanModeItem(Strings.FanCustomMode, "custom", Strings.FanCustomTooltip, () => {
+        var r = ApplyFanTableShared("custom");
+        if (!r.Ok) StudioDialog.Show(DialogOwner, r.Message ?? Strings.FanCurveLoadFailed, Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        return r.Ok;
+      });
       AddLibraryMenu(fanConfigMenu);
       fanConfigMenu.DropDownItems.Add(new ToolStripSeparator());
       fanConfigMenu.DropDownItems.Add(CreateRadioSubMenu(Strings.FanResponseSpeed, "tempSensitivityGroup", null, false,
@@ -272,9 +288,9 @@ namespace OmenSuperHub {
         (Strings.FanAutoProtectOn, autoFanProtect == "on", () => ApplyAutoFanProtectShared(true)),
         (Strings.FanAutoProtectOff, autoFanProtect == "off", () => {
           if (autoFanProtect == "off") return;
-          if (MessageBox.Show(DialogOwner,
+          if (StudioDialog.Show(DialogOwner,
               "关闭高温自动保护后，手动低转速下 CPU 接近温度上限时将不再自动切回降温曲线。\n\n确定要关闭吗？",
-              Strings.FanAutoProtect, MessageBoxButtons.YesNo, MessageBoxIcon.Warning) != DialogResult.Yes) {
+              Strings.FanAutoProtect, MessageBoxButtons.YesNo, MessageBoxIcon.Warning, MessageBoxDefaultButton.Button2) != DialogResult.Yes) {
             UpdateCheckedState("autoFanProtectGroup", Strings.FanAutoProtectOn);
             return;
           }
@@ -288,7 +304,7 @@ namespace OmenSuperHub {
         string menuText = isFanCleanSupported ? Strings.CleanCreekMenuItem : Strings.CleanCreekLegacyMenuItem;
         fanControlMenu.DropDownItems.Add(CreateMenuItem(menuText, null, (s, e) => {
           var r = StartFanCleanShared(DialogOwner);
-          if (!r.Ok) MessageBox.Show(DialogOwner, r.Message, Strings.CleanCreekTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+          if (!r.Ok) StudioDialog.Show(DialogOwner, r.Message, Strings.CleanCreekTitle, MessageBoxButtons.OK, MessageBoxIcon.Warning);
         }, false));
         fanControlMenu.DropDownItems.Add(new ToolStripSeparator());
       }
@@ -302,31 +318,24 @@ namespace OmenSuperHub {
       }, false));
       fanControlMenu.DropDownItems.Add(CreateMenuItem(Strings.SetFanSpeedSlider, "fanControlGroup", (s, e) => { }, false));
       int fanMax = platformMaxFanSpeed > 0 ? (int)(platformMaxFanSpeed * 1.1 / 100) : 64;
+      bool fanSliderDragging = false;
+      bool fanSliderMoved = false;
       (fanTrackBar, fanValueLabel) = AddTrackBarSlider(fanControlMenu, 0, fanMax, fanMax / 2, 800,
         v => $"{v * 100} RPM",
         onValueChanged: v => {
-          if (IsFanCleaning) return;
-          lock (fanCommandLock) {
-            if (IsFanCleaning) return;
-            fanControl = v * 100 + " RPM";
-            fanControlTimer.Change(Timeout.Infinite, Timeout.Infinite);
-            SetFanLevel((byte)v, (byte)v, Is3FanNb);
-          }
-          SaveConfig("FanControl");
-          UpdateCheckedState("fanControlGroup", Strings.SetFanSpeedSlider);
-          NotifyControlStateChanged();
+          fanSliderMoved = true;
+          ApplyFanManualRpmShared(v * 100, persist: !fanSliderDragging);
         },
         onMouseDown: v => {
-          if (IsFanCleaning) return;
-          lock (fanCommandLock) {
-            if (IsFanCleaning) return;
-            SetMaxFanSpeedOff();
-            fanControlTimer.Change(Timeout.Infinite, Timeout.Infinite);
-            SetFanLevel((byte)v, (byte)v, Is3FanNb);
-          }
-          UpdateCheckedState("fanControlGroup", Strings.SetFanSpeedSlider);
+          fanSliderDragging = true;
+          fanSliderMoved = false;
         },
-        onMouseUp: v => { if (!IsFanCleaning) { SaveConfig("FanControl"); NotifyControlStateChanged(); } });
+        onMouseUp: v => {
+          bool moved = fanSliderMoved;
+          fanSliderDragging = false;
+          fanSliderMoved = false;
+          if (moved) ApplyFanManualRpmShared(v * 100, persist: true);
+        });
       menu.Items.Add(fanControlMenu);
 
       performanceControlMenu = new ToolStripMenuItem(Strings.PerfControl);
@@ -374,18 +383,45 @@ namespace OmenSuperHub {
       }
       if (hasNVIDIAGpu) {
         ToolStripMenuItem gpuAppsMenu = new ToolStripMenuItem(Strings.GpuAppsMenu);
-        gpuAppsMenu.DropDownOpening += (s, e) => {
+        gpuAppsMenu.DropDownItems.Add(new ToolStripMenuItem("正在查询…") { Enabled = false });
+        gpuAppsMenu.DropDownClosed += (s, e) => {
+          trayGpuAppsVer++;
+          var oldCts = Interlocked.Exchange(ref trayGpuAppsCts, null);
+          if (oldCts != null) {
+            try { oldCts.Cancel(); } catch { }
+            try { oldCts.Dispose(); } catch { }
+          }
+        };
+        gpuAppsMenu.DropDownOpening += async (s, e) => {
+          int ver = ++trayGpuAppsVer;
+          var prevCts = Interlocked.Exchange(ref trayGpuAppsCts, null);
+          if (prevCts != null) {
+            try { prevCts.Cancel(); } catch { }
+            try { prevCts.Dispose(); } catch { }
+          }
+          var cts = new CancellationTokenSource();
+          trayGpuAppsCts = cts;
           gpuAppsMenu.DropDownItems.Clear();
-          var apps = GetGpuApps();
-          if (apps.Count == 0) {
+          gpuAppsMenu.DropDownItems.Add(new ToolStripMenuItem("正在查询独显进程…") { Enabled = false });
+
+          GpuAppsSnapshot snap = null;
+          try { snap = await ReadGpuAppsDiagnosticsAsync(cts.Token); }
+          catch { }
+          if (monitorClosing || ver != trayGpuAppsVer || cts.IsCancellationRequested || gpuAppsMenu.IsDisposed) return;
+
+          gpuAppsMenu.DropDownItems.Clear();
+          if (snap == null || !snap.Ok) {
+            gpuAppsMenu.DropDownItems.Add(new ToolStripMenuItem(snap?.Error ?? Strings.GpuAppsNone) { Enabled = false });
+          } else if (snap.Apps == null || snap.Apps.Length == 0) {
             gpuAppsMenu.DropDownItems.Add(new ToolStripMenuItem(Strings.GpuAppsNone) { Enabled = false });
           } else {
-            foreach (var app in apps) {
-              var appItem = new ToolStripMenuItem($"{app.ProcessName} (PID: {app.ProcessId})");
+            foreach (var app in snap.Apps) {
+              var localApp = app;
+              var appItem = new ToolStripMenuItem($"{localApp.Name} (PID: {localApp.Pid})");
               appItem.Click += (sender, args) => {
-                if (MessageBox.Show(DialogOwner, Strings.GpuCloseConfirm(app.ProcessName), Strings.GpuCloseTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
-                  try { Process.GetProcessById(app.ProcessId).Kill(); }
-                  catch (Exception ex) { MessageBox.Show(DialogOwner, Strings.GpuCloseError(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error); }
+                if (StudioDialog.Show(DialogOwner, Strings.GpuCloseConfirm(localApp.Name), Strings.GpuCloseTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) == DialogResult.Yes) {
+                  try { Process.GetProcessById(localApp.Pid).Kill(); }
+                  catch (Exception ex) { StudioDialog.Show(DialogOwner, Strings.GpuCloseError(ex.Message), Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error); }
                 }
               };
               gpuAppsMenu.DropDownItems.Add(appItem);
@@ -540,13 +576,15 @@ namespace OmenSuperHub {
         DBMenu.DropDownItems.Add(CreateMenuItem(Strings.DbUnlocked, "DBGroup", (s, e) => { }, false, Strings.PerfDbUnlockTooltip));
         DBMenu.DropDownItems.Add(CreateMenuItem(Strings.DbNormal, "DBGroup", (s, e) => {
           DBVersion = 2;
-          countDB = 0;
-          performanceControlMenu.Enabled = true;
-          performanceControlMenu.ToolTipText = "";
+          Volatile.Write(ref countDB, 0);
+          Volatile.Write(ref _dbUnlockActive, 0);
+          SyncDbMenuState(true, "");
           //ChangeDBVersion(DBVersion);
 
           ChangeDBState(true);
           SaveConfig("DBVersion");
+          NotifyControlStateChanged();
+          TryReplayDeferredPowerAutoSwitch();
         }, true, Strings.PerfDbNormalTooltip));
         performanceControlMenu.DropDownItems.Add(DBMenu);
       }
@@ -741,7 +779,8 @@ namespace OmenSuperHub {
         }
       };
       historyItem.MouseEnter += (sender, args) => syncHistoryItem();
-      menu.Opening += (sender, args) => syncHistoryItem();
+      trayMenuOpeningHandler = (sender, args) => syncHistoryItem();
+      menu.Opening += trayMenuOpeningHandler;
       menu.Items.Add(historyItem);
       menu.Items.Add(PhaseMenu());
       ToolStripMenuItem omenKeyMenu = new ToolStripMenuItem(Strings.OmenKeyMenu);
@@ -759,14 +798,14 @@ namespace OmenSuperHub {
       }, omenKey == OmenKeyActions.Preset);
 
       omenKeyPresetCandidatesMenu.DropDownItems.Add(new ToolStripMenuItem());
-      ToolStripDropDownClosingEventHandler keepPresetCandidatesMenuOpen = (s, e) => {
+      trayMenuKeepOpenHandler = (s, e) => {
         if (keepOmenKeyPresetCandidatesMenuOpen && e.CloseReason == ToolStripDropDownCloseReason.ItemClicked) {
           e.Cancel = true;
         }
       };
-      menu.Closing += keepPresetCandidatesMenuOpen;
-      omenKeyMenu.DropDown.Closing += keepPresetCandidatesMenuOpen;
-      omenKeyPresetCandidatesMenu.DropDown.Closing += keepPresetCandidatesMenuOpen;
+      menu.Closing += trayMenuKeepOpenHandler;
+      omenKeyMenu.DropDown.Closing += trayMenuKeepOpenHandler;
+      omenKeyPresetCandidatesMenu.DropDown.Closing += trayMenuKeepOpenHandler;
       omenKeyPresetCandidatesMenu.DropDown.Closed += (s, e) => {
         keepOmenKeyPresetCandidatesMenuOpen = false;
       };
@@ -890,11 +929,15 @@ namespace OmenSuperHub {
         langItem.Click += (s, e) => {
           if (appLanguage == localLang.code) return;
 
-          CloseAllOpenForms();
+          foreach (var hf in Application.OpenForms.OfType<HelpForm>().ToList()) {
+            try { if (!hf.IsDisposed) hf.Close(); } catch { }
+          }
           appLanguage = localLang.code;
           ApplyLanguage(appLanguage);
           SaveConfig("AppLanguage");
           RefreshMenu();
+          UpdateTrayIconText();
+          NotifyControlStateChanged();
         };
         languageMenu.DropDownItems.Add(langItem);
       }
@@ -1127,14 +1170,20 @@ namespace OmenSuperHub {
     static void ToggleHardwareMonitor(bool isCpu, bool enable) {
       if (enable) {
         bool wasAllOff = !monitorCPU && !monitorGPU;
-        if (isCpu) {
-          monitorCPU = true; cpuTempReady = false;
-          rawPowerCPU = rawFrequencyCPU = CPUPower = CPUFrequency = 0f;
-        } else {
-          monitorGPU = true; gpuTempReady = false;
-          rawPowerGPU = rawFrequencyGPU = GPUPower = GPUFrequency = 0f;
+        long nowEnable = monitorClock.ElapsedMilliseconds;
+        lock (powerGate) {
+          Volatile.Write(ref sensorSilenceSinceMs, nowEnable);
+          sensorStallRestarts = 0;
+          if (isCpu) {
+            monitorCPU = true; cpuTempReady = false; lastCpuTempMs = 0; cpuMonitorEnabledAtMs = nowEnable;
+            rawPowerCPU = rawFrequencyCPU = CPUPower = CPUFrequency = 0f;
+          } else {
+            monitorGPU = true; gpuTempReady = false; lastGpuTempMs = 0; gpuMonitorEnabledAtMs = nowEnable;
+            rawPowerGPU = rawFrequencyGPU = GPUPower = GPUFrequency = 0f;
+          }
         }
         if (wasAllOff) {
+          Volatile.Write(ref sensorSilenceSinceMs, nowEnable);
           tempReady = false;
           if (isCpu) {
             gpuTempReady = false;
@@ -1156,15 +1205,17 @@ namespace OmenSuperHub {
           skipCheckedUpdate = true;
           return;
         }
-        if (isCpu) {
-          monitorCPU = false; cpuTempReady = false;
-          rawPowerCPU = rawFrequencyCPU = CPUPower = CPUFrequency = 0f;
-          SetCpuMonitorState(false);
-        } else {
-          monitorGPU = false; gpuTempReady = false;
-          rawPowerGPU = rawFrequencyGPU = GPUPower = GPUFrequency = 0f;
-          SetGpuMonitorState(false);
+        lock (powerGate) {
+          if (isCpu) {
+            monitorCPU = false; cpuTempReady = false; lastCpuTempMs = 0;
+            rawPowerCPU = rawFrequencyCPU = CPUPower = CPUFrequency = 0f;
+          } else {
+            monitorGPU = false; gpuTempReady = false; lastGpuTempMs = 0;
+            rawPowerGPU = rawFrequencyGPU = GPUPower = GPUFrequency = 0f;
+          }
         }
+        if (isCpu) SetCpuMonitorState(false);
+        else SetGpuMonitorState(false);
         if (!monitorCPU && !monitorGPU) StopHardwareMonitor();
       }
       SaveConfig(isCpu ? "MonitorCPU" : "MonitorGPU");
@@ -1181,11 +1232,13 @@ namespace OmenSuperHub {
     static void ResetDBToNormal(bool enableDriver = false) {
       if (enableDriver) ChangeDBState(true);
       DBVersion = 2;
-      countDB = 0;
-      performanceControlMenu.Enabled = true;
-      performanceControlMenu.ToolTipText = "";
+      Volatile.Write(ref countDB, 0);
+      Volatile.Write(ref _dbUnlockActive, 0);
+      SyncDbMenuState(true, "");
       SaveConfig("DBVersion");
       UpdateCheckedState("DBGroup", Strings.DbNormal);
+      NotifyControlStateChanged();
+      TryReplayDeferredPowerAutoSwitch();
     }
 
     static void CheckOnly(ToolStripMenuItem parent, ToolStripMenuItem target) {
@@ -1417,11 +1470,124 @@ namespace OmenSuperHub {
       }
     }
 
+    static void SyncMenuStatesFromMemory() {
+      if (trayIcon?.ContextMenuStrip == null) return;
+      if (fanControlMenu != null && !fanControlMenu.IsDisposed) {
+        fanControlMenu.Enabled = !IsFanCleaning;
+      }
+      if (performanceControlMenu != null && !performanceControlMenu.IsDisposed) {
+        bool dbBusy = IsDbUnlockBusy;
+        performanceControlMenu.Enabled = !dbBusy;
+        performanceControlMenu.ToolTipText = dbBusy
+          ? (string.IsNullOrEmpty(dbLockReason) ? Strings.UnavailableReasonTip(Volatile.Read(ref countDB) + 1) : dbLockReason)
+          : "";
+      }
+
+      var presetItem = FindMenuItemByName(trayIcon.ContextMenuStrip.Items, currentPreset);
+      if (presetItem != null) UpdateCheckedState("presetsGroup", null, presetItem);
+
+      if (activeCurve != null && libraryMenu != null)
+        UpdateCheckedState("fanTableGroup", null, libraryMenu);
+      else
+        UpdateCheckedState("fanTableGroup", fanTable == "silent" ? Strings.FanSilentMode : fanTable == "custom" ? Strings.FanCustomMode : Strings.FanCoolMode);
+
+      if (fanControl == "auto") UpdateCheckedState("fanControlGroup", Strings.FanAuto);
+      else if (fanControl.Contains("max")) UpdateCheckedState("fanControlGroup", Strings.FanMax);
+      else if (TryParseSuffixedInt(fanControl, " RPM", 0, 12000, out int rpmVal)) {
+        UpdateCheckedState("fanControlGroup", Strings.SetFanSpeedSlider);
+        SyncTraySlider(fanTrackBar, fanValueLabel, rpmVal / 100, v => $"{v * 100} RPM");
+      }
+
+      string sensText = tempSensitivity == "realtime" ? Strings.FanRespRealtime
+        : tempSensitivity == "medium" ? Strings.FanRespMedium
+        : tempSensitivity == "low" ? Strings.FanRespLow : Strings.FanRespHigh;
+      UpdateCheckedState("tempSensitivityGroup", sensText);
+      UpdateCheckedState("autoFanProtectGroup", autoFanProtect == "on" ? Strings.FanAutoProtectOn : Strings.FanAutoProtectOff);
+
+      if (cpuPower == "null") UpdateCheckedState("cpuPowerGroup", Strings.NotSet);
+      else if (cpuPower == "max") {
+        UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
+        SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, 254, v => $"{v} W");
+      } else if (TryParseSuffixedInt(cpuPower, " W", 5, 254, out int cpuW)) {
+        UpdateCheckedState("cpuPowerGroup", Strings.SetCpuPowerSlider);
+        SyncTraySlider(cpuPowerTrackBar, cpuPowerValueLabel, cpuW, v => $"{v} W");
+      }
+
+      if (tppPower == "null") UpdateCheckedState("tppPowerGroup", Strings.NotSet);
+      else if (tppPower == "max") {
+        UpdateCheckedState("tppPowerGroup", Strings.SetTppSlider);
+        SyncTraySlider(tppTrackBar, tppValueLabel, 254, v => $"{v} W");
+      } else if (TryParseSuffixedInt(tppPower, " W", 20, 254, out int tppW)) {
+        UpdateCheckedState("tppPowerGroup", Strings.SetTppSlider);
+        SyncTraySlider(tppTrackBar, tppValueLabel, tppW, v => $"{v} W");
+      }
+
+      UpdateCheckedState("tgpPowerGroup", tgpPower == "on" ? Strings.Enable : Strings.Disable);
+      UpdateCheckedState("ppabPowerGroup", ppabPower == "on" ? Strings.Enable : Strings.Disable);
+      UpdateCheckedState("dStateGroup", dState == "low" ? Strings.LowPower : Strings.Standard);
+
+      if (iccMax == "null") UpdateCheckedState("iccMaxGroup", Strings.NotSet);
+      else UpdateCheckedState("iccMaxGroup", iccMax);
+
+      if (acLoadline == "null") UpdateCheckedState("acLoadLineGroup", Strings.NotSet);
+      else if (int.TryParse(acLoadline, out int llVal) && llVal >= 1)
+        UpdateCheckedState("acLoadLineGroup", (180 - 10 * llVal).ToString());
+
+      if (hasNVIDIAGpu) {
+        UpdateCheckedState("graphicsModeGroup", GfxModeRawName(NvGraphicsMode));
+        UpdateCheckedState("DBGroup", DBVersion == 1 ? Strings.DbUnlocked : Strings.DbNormal);
+
+        if (gpuCoreOverclockTrackBar != null) {
+          int coreIdx = gpuCoreOverclock >= 0 ? Math.Max(gpuCoreOverclockTrackBar.Minimum, Math.Min(gpuCoreOverclockTrackBar.Maximum, gpuCoreOverclock / 15)) : 0;
+          SyncTraySlider(gpuCoreOverclockTrackBar, gpuCoreOverclockValueLabel, coreIdx, v => $"{v * 15} MHz");
+        }
+        UpdateCheckedState("gpuCoreOverclockGroup", gpuCoreOverclock < 0 ? Strings.NotSet : Strings.SetGpuCoreOverclockSlider);
+
+        if (gpuMemoryOverclockTrackBar != null) {
+          int memIdx = gpuMemoryOverclock >= 0 ? Math.Max(gpuMemoryOverclockTrackBar.Minimum, Math.Min(gpuMemoryOverclockTrackBar.Maximum, gpuMemoryOverclock / 100)) : 0;
+          SyncTraySlider(gpuMemoryOverclockTrackBar, gpuMemoryOverclockValueLabel, memIdx, v => $"{v * 100} MHz");
+        }
+        UpdateCheckedState("gpuMemoryOverclockGroup", gpuMemoryOverclock < 0 ? Strings.NotSet : Strings.SetGpuMemoryOverclockSlider);
+
+        if (gpuClockTrackBar != null) {
+          if (gpuClock < gpuClockTrackBar.Minimum * 10) {
+            UpdateCheckedState("gpuClockGroup", Strings.Unlimited);
+          } else {
+            SyncTraySlider(gpuClockTrackBar, gpuClockValueLabel, gpuClock / 10, v => $"{v * 10} MHz");
+            UpdateCheckedState("gpuClockGroup", Strings.SetGpuClockSlider);
+          }
+        }
+
+        EnsureFrameRateMap();
+        if (maxFrameRate >= 0) {
+          SyncTraySlider(maxFrameRateTrackBar, maxFrameRateValueLabel, FrameRateToIndex(maxFrameRate), v => { int fps = IndexToFrameRate(v); return fps > 0 ? $"{fps} FPS" : Strings.Unlimited; });
+          UpdateCheckedState("maxFrameRateGroup", Strings.SetMaxFrameRateSlider);
+        } else {
+          UpdateCheckedState("maxFrameRateGroup", Strings.NotSet);
+        }
+      }
+
+      UpdateCheckedState("monitorCPUGroup", monitorCPU ? Strings.MonitorCpuOn : Strings.MonitorCpuOff);
+      if (hasNVIDIAGpu) UpdateCheckedState("monitorGPUGroup", monitorGPU ? Strings.MonitorGpuOn : Strings.MonitorGpuOff);
+      UpdateCheckedState("monitorFanGroup", monitorFan ? Strings.MonitorFanOn : Strings.MonitorFanOff);
+      UpdateCheckedState("monitorRefreshGroup", monitorRefreshRate == "high" ? Strings.MonitorRefreshHigh : Strings.MonitorRefreshLow);
+      UpdateCheckedState("tempDisplayGroup", tempDisplayMode == "raw" ? Strings.TempRaw : Strings.TempSmoothed);
+      UpdateMonitorMetricCheckedStates();
+
+      UpdateCheckedState("floatingBarGroup", floatingBar == "on" ? Strings.FloatingShow : Strings.FloatingHide);
+      SyncTraySlider(textSizeTrackBar, textSizeLabel, textSize / 4, v => $"{v * 4}");
+      UpdateCheckedState("omenKeyGroup", GetOmenKeyActionMenuText(omenKey));
+      UpdateCheckedState("customIconGroup", customIcon == "custom" ? Strings.IconCustom : customIcon == "dynamic" ? Strings.IconDynamic : Strings.IconOriginal);
+      UpdateCheckedState("dataLocalizeGroup", dataLocalize == "on" ? Strings.Enable : Strings.Disable);
+      UpdateCheckedState("autoStartGroup", autoStart == "on" ? Strings.Enable : Strings.Disable);
+      RestoreLanguageChecked();
+    }
+
     static void RefreshMenu() {
       if (trayIcon == null || trayIcon.ContextMenuStrip == null) return;
       CloseOpenTrayMenus(trayIcon.ContextMenuStrip);
       BuildTrayMenu(trayIcon.ContextMenuStrip);
-      RestoreConfig();
+      SyncMenuStatesFromMemory();
     }
 
     // Generalized fan curve editor: handles cool.txt, silent.txt, and custom.txt.
@@ -1440,9 +1606,17 @@ namespace OmenSuperHub {
           }
 
           var oldEditor = activeFanCurveEditor;
-          activeFanCurveEditor = null;
-          activeFanCurveEditorPath = null;
-          try { oldEditor.Close(); } catch { }
+          try { oldEditor.Close(); }
+          catch { ActivateForm(oldEditor); return; }
+          if (!oldEditor.IsDisposed) {
+            // User declined discarding unsaved changes — keep single-instance reference & editing guard intact.
+            ActivateForm(oldEditor);
+            return;
+          }
+          if (ReferenceEquals(activeFanCurveEditor, oldEditor)) {
+            activeFanCurveEditor = null;
+            activeFanCurveEditorPath = null;
+          }
         }
 
         FanCurveProfile initialProfile;
@@ -1456,6 +1630,9 @@ namespace OmenSuperHub {
         int gpuMaximum = maxGPUTemp ?? 90;
         int detectedMaximum = platformMaxFanSpeed ?? 5600;
         int fanMaximum = Math.Max(1000, (int)(Math.Ceiling(detectedMaximum * 1.1 / 100D) * 100D));
+        string openedPreset = currentPreset;
+        int openedSwitchVer = Volatile.Read(ref presetSwitchVersion);
+        ReadPersistedCurveBinding(openedPreset, out string openedBoundId, out _);
         var editor = new FanCurveForm(initialProfile, cpuMaximum, gpuMaximum, fanMaximum, filePath, windowTitle);
         activeFanCurveEditor = editor;
         activeFanCurveEditorPath = filePath;
@@ -1468,15 +1645,20 @@ namespace OmenSuperHub {
 
           if (editor.EditorResult == FanCurveEditorResult.SavedAndApplied) {
             string fanTableKey = System.IO.Path.GetFileNameWithoutExtension(fileName).ToLowerInvariant();
-            if (!SelectOriginalCurve()) return;
-            fanTable = fanTableKey;
-            LoadFanConfig(fileName);
-            SaveConfig("FanTable");
-            string modeText =
-                fanTableKey == "silent" ? Strings.FanSilentMode :
-                fanTableKey == "cool" ? Strings.FanCoolMode :
-                Strings.FanCustomMode;
-            UpdateCheckedState("fanTableGroup", modeText);
+            if (currentPreset != openedPreset || openedSwitchVer != Volatile.Read(ref presetSwitchVersion)) {
+              // 预设在编辑期间已切换：文件已落盘，不再误解绑新预设的曲线库绑定；仅当新预设正使用同名原版曲线时刷新内存曲线
+              if (activeCurve == null && fanTable == fanTableKey &&
+                  TryReadValidatedOriginalCurve(fileName, out FanCurveProfile reloaded, out _, out _)) {
+                originalCurveWarning = null;
+                LoadFanConfigFromProfile(reloaded);
+                NotifyControlStateChanged();
+              }
+              return;
+            }
+            var res = ApplyFanTableShared(fanTableKey, openedPreset, openedSwitchVer, openedBoundId, enforceExpectedCurveId: true);
+            if (!res.Ok) {
+              StudioDialog.Show(DialogOwner, res.Message ?? Strings.FanCurveLoadFailed, Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            }
           }
         };
         editor.Show();
@@ -1500,34 +1682,11 @@ namespace OmenSuperHub {
 
 
     static bool ApplyCustomFanConfig() {
-      string baseDirectory = AppDomain.CurrentDomain.BaseDirectory;
-      string coolFilePath = Path.Combine(baseDirectory, "cool.txt");
-      string customFilePath = Path.Combine(baseDirectory, "custom.txt");
-
-      try {
-        if (!File.Exists(customFilePath)) {
-          if (!File.Exists(coolFilePath))
-            CreateDefaultFanCurveProfile(false).Save(coolFilePath);
-          File.Copy(coolFilePath, customFilePath);
-        }
-
-        if (!SelectOriginalCurve()) return false;
-        fanTable = "custom";
-        LoadFanConfig("custom.txt");
-        SaveConfig("FanTable");
-        return true;
-      } catch (Exception ex) when (
-          ex is IOException ||
-          ex is UnauthorizedAccessException ||
-          ex is InvalidDataException) {
-        MessageBox.Show(
-            Application.OpenForms.OfType<HelpForm>().FirstOrDefault(),
-            Strings.FanCurveLoadFailed + Environment.NewLine + ex.Message,
-            Strings.Error,
-            MessageBoxButtons.OK,
-            MessageBoxIcon.Error);
-        return false;
+      var res = ApplyFanTableShared("custom");
+      if (!res.Ok) {
+        StudioDialog.Show(DialogOwner, res.Message ?? Strings.FanCurveLoadFailed, Strings.Error, MessageBoxButtons.OK, MessageBoxIcon.Warning);
       }
+      return res.Ok;
     }
 
     static ToolStripMenuItem CreateMenuItem(string text, string group, EventHandler action, bool isChecked, string toolTip = null) {
@@ -1550,12 +1709,13 @@ namespace OmenSuperHub {
           if (MessageBox.Show(DialogOwner, Strings.PerfDbUnlockWarning, Strings.DbUnlockTitle, MessageBoxButtons.YesNo, MessageBoxIcon.Question) == DialogResult.Yes) {
             DBVersion = 1;
             ChangeDBVersion(DBVersion);
-            countDB = countDBInit;
+            Volatile.Write(ref _dbUnlockActive, 1);
+            Volatile.Write(ref countDB, countDBInit);
             ChangeDBState(true);
             SetGpuPowerState(true, true);
-            performanceControlMenu.Enabled = false;
-            performanceControlMenu.ToolTipText = Strings.UnavailableReasonTip(countDB + 1);
+            SyncDbMenuState(false, Strings.UnavailableReasonTip(countDBInit + 1));
             SaveConfig("DBVersion");
+            NotifyControlStateChanged();
           } else {
             return;
           }

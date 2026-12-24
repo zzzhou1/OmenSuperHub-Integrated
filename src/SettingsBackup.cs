@@ -31,7 +31,7 @@ namespace OmenSuperHub {
     static readonly string[] UserFields = PresetFields.Concat(CurveLibrary.Slots.Select(s => s + "Name"))
       .Concat(("CurrentPreset CustomIcon OmenKey OmenKeyPresetCandidates IntegratedFloatingBarSize " +
         "IntegratedFloatingBarLoc IntegratedFloatingBar IntegratedFloatingBarScreen IntegratedFloatingBarBg " +
-        "DataLocalize AppLanguage AutoFanProtect").Split(' ')).ToArray();
+        "DataLocalize AppLanguage AutoFanProtect TrayScrollSwitch PowerAutoSwitch PowerAcPreset PowerBatteryPreset PowerSwitchDelaySec").Split(' ')).ToArray();
 
     internal static bool ShowDialog(IWin32Window owner, bool preview) {
       using (var form = new BackupForm(preview || !CanRestore()))
@@ -58,6 +58,7 @@ namespace OmenSuperHub {
           case "GpuClock": return n == 0 || n >= 210 && n <= 4000;
           case "MaxFrameRate": return n >= -1 && n <= 1000;
           case "IntegratedFloatingBarSize": return n >= 24 && n <= 72;
+          case "PowerSwitchDelaySec": return n >= 0 && n <= 15;
           default: return IsBoolean(name) && (n == 0 || n == 1);
         }
       }
@@ -70,6 +71,7 @@ namespace OmenSuperHub {
           CultureInfo.InvariantCulture, out int v) && v >= low && v <= high;
       switch (name) {
         case "CurrentPreset": return IsPreset(s);
+        case "PowerAcPreset": case "PowerBatteryPreset": return CurveLibrary.Slots.Contains(s);
         case "OmenKeyPresetCandidates": return s == "" || s.Split(';').All(IsPreset);
         case "OmenKey": return s == "preset" || s == "custom" || s == "default" || s == "none";
         case "FanTable": return s == "silent" || s == "custom" || s == "cool";
@@ -89,6 +91,7 @@ namespace OmenSuperHub {
           return OverlayPlacement.IsCustom(s) || s == "left" || s == "right" || s == "bottomLeft" || s == "bottomRight";
         case "AppLanguage": return s == "zh-CN" || s == "zh-TW" || s == "en";
         case "IntegratedFloatingBar": case "DataLocalize": case "AutoFanProtect":
+        case "TrayScrollSwitch": case "PowerAutoSwitch":
         case "TgpPower": case "PpabPower": return s == "on" || s == "off";
         default: return name.EndsWith("Name", StringComparison.Ordinal)
           ? s.Length <= 64 : IsBoolean(name) && bool.TryParse(s, out _);
@@ -186,7 +189,7 @@ namespace OmenSuperHub {
           Require(ReadText(path, Limit(file)) == text, file);
           if (file == PhaseOptions.FileName) PhaseOptions.ValidateFile(text.TrimStart('\uFEFF'));
           else if (file.EndsWith(".txt", StringComparison.Ordinal))
-            CurveLibrary.Validate(FanCurveProfile.Load(path), 120, 100, 7200);
+            CurveLibrary.Validate(FanCurveProfile.Load(path), 120, 100, 7200, requireHighTempFloor: false);
         }
         new CurveLibrary(temp, true, 120, 100, 7200);
       });
@@ -303,6 +306,11 @@ namespace OmenSuperHub {
       var localAction = before["Settings"]["Global"]["OmenKey"];
       if (preserveLocalOmenKey) global.Remove("OmenKey");
       else if (global["OmenKey"] == null && localAction != null) global["OmenKey"] = localAction.DeepClone();
+      // Preserve local v1.2 optional settings when restoring an older v1.1 backup that predates them.
+      foreach (string optField in new[] { "TrayScrollSwitch", "PowerAutoSwitch", "PowerAcPreset", "PowerBatteryPreset", "PowerSwitchDelaySec" }) {
+        if (global[optField] == null && before["Settings"]["Global"][optField] != null)
+          global[optField] = before["Settings"]["Global"][optField].DeepClone();
+      }
       foreach (string slot in CurveLibrary.Slots)
         if (!target[slot].HasValues) target[slot] = before["Settings"][slot].DeepClone();
       var undo = new Stack<Action>();

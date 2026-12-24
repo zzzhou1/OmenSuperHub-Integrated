@@ -37,22 +37,32 @@ partial class FeatureChecks {
       ((Button)Field(center,"pause")).PerformClick();
       int count=(int)Prop(chart,"Count");
       Check((bool)Prop(chart,"Frozen"),"pause");
-      ((Button)Field(center,"mode")).PerformClick();
+      var modeCtrl=Field(center,"mode");
+      if(modeCtrl is Button)((Button)modeCtrl).PerformClick();
+      else Assign(modeCtrl,"SelectedIndex",1);
       Call(center,"Tick");Check((bool)Prop(chart,"Power") && count==(int)Prop(chart,"Count"),"mode");
+      var spanCtrl=Field(center,"spanBtn");
+      if(!(spanCtrl is Button)) {
+        Assign(spanCtrl,"SelectedIndex",1);Check((int)Prop(chart,"WindowSeconds")==300,"span 5m");
+        Assign(spanCtrl,"SelectedIndex",0);Check((int)Prop(chart,"WindowSeconds")==60,"span 60s");
+      }
       ((Button)Field(center,"background")).PerformClick();
       Capture(center,"power");
       Call(center,"Run","home");
       Check(!(bool)Prop(chart,"Frozen") && !(bool)Prop(chart,"Power"),"reset");
       var state=Field(center,"state");
       var snap=Field(state,"Reading");
-      if(snap!=null){
-        double time=(double)Field(snap,"Ts");
-        for(int i=0;i<500;i++){
-          var row=Make("MonitorSample");T("MonitorSample").GetField("Ts",F).SetValue(row,time+i);
-          Call(chart,"UpdateSample",row,time+i);
-        }
-        Check((int)Prop(chart,"Count")<=61,"ring size");
+      double time=snap!=null?(double)Field(snap,"Ts"):(double)T("MonitorSample").GetProperty("Now",F).GetValue(null,null);
+      for(int i=0;i<500;i++){
+        var row=Make("MonitorSample");T("MonitorSample").GetField("Ts",F).SetValue(row,time+i);
+        Call(chart,"UpdateSample",row,time+i);
       }
+      int kept=(int)Prop(chart,"Count");
+      Check(kept>=300 && kept<=310,"ring size 5m");
+      Call(chart,"SetWindowSeconds",300);
+      Check((int)Prop(chart,"WindowSeconds")==300,"window 5m");
+      Call(chart,"SetWindowSeconds",60);
+      Check((int)Prop(chart,"WindowSeconds")==60,"window 60s");
       Call(center,"Run","notice");
       Check(!(bool)Field(Field(center,"state"),"Notices"),"notice command");
       center.Close();

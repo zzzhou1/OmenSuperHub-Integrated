@@ -341,8 +341,11 @@ internal sealed class IntelCpu : GenericCpu
             ActivateSensor(_packageTemperature);
         }
 
+        bool lightweightCpu = settings != null && settings.GetValue("osh.lightweightCpu", "0") == "1";
+
         _busClock = new Sensor("Bus Speed", 0, SensorType.Clock, this, settings);
-        _coreClocks = new Sensor[_coreCount];
+        int clockCount = lightweightCpu ? Math.Min(1, _coreCount) : _coreCount;
+        _coreClocks = new Sensor[clockCount];
         for (int i = 0; i < _coreClocks.Length; i++)
         {
             _coreClocks[i] = new Sensor(CoreString(i), i + 1, SensorType.Clock, this, settings);
@@ -393,7 +396,8 @@ internal sealed class IntelCpu : GenericCpu
             {
                 string[] powerSensorLabels = ["CPU Package", "CPU Cores", "CPU Graphics", "CPU Memory", "CPU Platform"];
 
-                for (int i = 0; i < _energyStatusMsrs.Length; i++)
+                int powerCount = lightweightCpu ? Math.Min(1, _energyStatusMsrs.Length) : _energyStatusMsrs.Length;
+                for (int i = 0; i < powerCount; i++)
                 {
                     if (!_pawnModule.ReadMsr(_energyStatusMsrs[i], out eax, out uint _))
                         continue;

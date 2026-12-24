@@ -24,6 +24,37 @@ namespace OmenSuperHub {
     }
     static volatile MonitorSample.Frame lastFrame;
     static volatile MonitorSample lastReading;
+    // In-memory 5-minute 1Hz ring buffer so Control Center opens with an instant full curve (zero CSV disk read).
+    const int RecentRingCapacity = 320;
+    static readonly object recentRingLock = new object();
+    static readonly MonitorSample[] recentRing = new MonitorSample[RecentRingCapacity];
+    static int recentRingHead, recentRingCount;
+
+    static void PushRecentSample(MonitorSample sample) {
+      if (sample == null || sample.Ts <= 0) return;
+      lock (recentRingLock) {
+        recentRing[recentRingHead] = sample;
+        recentRingHead = (recentRingHead + 1) % RecentRingCapacity;
+        if (recentRingCount < RecentRingCapacity) recentRingCount++;
+      }
+    }
+
+    internal static List<MonitorSample> GetRecentMemorySamples(double now, int windowSeconds = 300) {
+      var result = new List<MonitorSample>(Math.Min(RecentRingCapacity, windowSeconds + 4));
+      double minTs = now - Math.Max(60, windowSeconds) - 2.0;
+      double maxTs = now + 2.0;
+      lock (recentRingLock) {
+        int start = (recentRingHead - recentRingCount + RecentRingCapacity) % RecentRingCapacity;
+        double prevTs = 0;
+        for (int i = 0; i < recentRingCount; i++) {
+          var s = recentRing[(start + i) % RecentRingCapacity];
+          if (s == null || s.Ts < minTs || s.Ts > maxTs || s.Ts <= prevTs) continue;
+          result.Add(s);
+          prevTs = s.Ts;
+        }
+      }
+      return result;
+    }
     static MonitorStorage storage;
     static MonitorOverlay overlay;
     static MonitorHistoryForm historyWindow;
@@ -62,6 +93,7 @@ namespace OmenSuperHub {
       CloseFloatingForm();
       if (libraryDialog != null && !libraryDialog.IsDisposed) libraryDialog.Close();
       if (historyWindow != null && !historyWindow.IsDisposed) historyWindow.Close();
+      DisposeTrayIconResources();
       var icon = Interlocked.Exchange(ref trayIcon, null);
       if (icon != null) {
         try { icon.Visible = false; icon.Dispose(); } catch { }
@@ -69,6 +101,8 @@ namespace OmenSuperHub {
     }
 
     static int failedStarts;
+    static int sensorStallRestarts;
+    static long lastSensorStallRestartMs;
     static readonly object powerGate = new object();
     static volatile bool monitorSleeping;
     static int powerEpoch;
@@ -83,13 +117,25 @@ namespace OmenSuperHub {
         monitorSleeping = true;
         InvalidateReadings();
         lastReading = null;
-        Interlocked.Exchange(ref lastFanRead, -10000);
+        InvalidateMeasuredFanLevels();
         Interlocked.Exchange(ref childStarted, monitorClock.ElapsedMilliseconds);
-        if (mode == PowerModes.Resume) fallbackPower?.Reset();
+        if (mode == PowerModes.Resume) {
+          fallbackPower?.Reset();
+          Volatile.Write(ref sensorSilenceSinceMs, monitorClock.ElapsedMilliseconds);
+          sensorStallRestarts = 0;
+        } else if (mode == PowerModes.Suspend) {
+          // Never leave DB unlock permanently stuck across system suspend; resume RestoreConfig re-evaluates cleanly.
+          Volatile.Write(ref countDB, 0);
+          Volatile.Write(ref _dbUnlockActive, 0);
+          tryTimes = 0;
+        }
         countRestore = mode == PowerModes.Resume ? 3 : 0;
         monitorSleeping = mode == PowerModes.Suspend;
       }
-      if (mode == PowerModes.Suspend) AbortFanCleanForSuspendOrExit();
+      if (mode == PowerModes.Suspend) {
+        AbortFanCleanForSuspendOrExit();
+        SyncDbMenuState(true, "");
+      }
       uiContext?.Post(_ => {
         if (monitorClosing || epoch != Volatile.Read(ref powerEpoch)) return;
         CloseFloatingForm();
@@ -115,8 +161,17 @@ namespace OmenSuperHub {
 
     static void InvalidateReadings() {
       lastFrame = null;
+      lastHeartbeatMs = lastCpuTempMs = lastGpuTempMs = 0;
+      long now = monitorClock.ElapsedMilliseconds;
+      cpuMonitorEnabledAtMs = now;
+      gpuMonitorEnabledAtMs = now;
+      gpuLastSleepMs = 0;
+      // Preserve sensorSilenceSinceMs across watchdog restarts so prolonged sensor failure still enters safe fan floor (P0-R1).
+      if (Volatile.Read(ref sensorSilenceSinceMs) == long.MinValue)
+        Volatile.Write(ref sensorSilenceSinceMs, now);
       cpuTempReady = gpuTempReady = tempReady = false;
       rawGotGPU = false;
+      rawGpuState = GpuTelemetryState.Unknown;
       rawPowerCPU = rawPowerGPU = CPUPower = GPUPower = CPUFrequency = GPUFrequency = 0;
     }
 
@@ -156,11 +211,11 @@ namespace OmenSuperHub {
         lock (samplingLock) {
           if (monitorClosing || monitorSleeping || epoch != Volatile.Read(ref powerEpoch)) return;
           long now = monitorClock.ElapsedMilliseconds;
+          ExpireStaleTemperatures(now);
           var frame = lastFrame;
-          var fans = fanSpeedNow;
           double? speed = null;
-          if (monitorFan && fans != null && fans.Count >= 2 && now - Interlocked.Read(ref lastFanRead) <= 5000)
-            speed = (fans[0] + fans[1]) * 50;
+          if (TryGetMeasuredFanLevels(out int mf0, out int mf1, out _))
+            speed = (mf0 + mf1) * 50;
           var sample = MonitorSample.Create(frame, now, currentPreset, monitorCPU, monitorGPU,
             cpuTempReady ? MonitorSample.Positive(CPUTemp, 125) : null,
             gpuTempReady ? MonitorSample.Positive(GPUTemp, 125) : null,
@@ -168,26 +223,71 @@ namespace OmenSuperHub {
           lock (powerGate) {
             if (monitorClosing || monitorSleeping || epoch != powerEpoch) return;
             lastReading = sample;
+            PushRecentSample(sample);
             if (!publishingPaused) storage?.Publish(sample);
           }
           QueueRedraw();
           // Only recycle this controller's own stalled reader. Its Exited handler
           // owns the delayed restart. Never search for or kill other OSH instances.
+          // Check heartbeat stall (always 20s) AND sensor-specific stalls (guarded against
+          // absent PawnIO and bounded with exponential backoff / cap so healthy sensors aren't killed every 23s).
           var child = hwMonitorProcess;
-          if (child != null && !hwMonitorStopping && (monitorCPU || monitorGPU) &&
-              now - Math.Max(Interlocked.Read(ref childStarted), frame?.Received ?? 0) > 20000) {
-            uiContext?.Post(_ => {
-              if (monitorClosing || monitorSleeping || epoch != Volatile.Read(ref powerEpoch)
-                  || hwMonitorStopping || !ReferenceEquals(hwMonitorProcess, child)
-                  || !ReferenceEquals(lastFrame, frame) || !(monitorCPU || monitorGPU)) return;
-              try {
-                if (!child.HasExited) {
-                  Logger.Error("Sensor reader stopped responding. Restarting reader.");
-                  InvalidateReadings();
-                  child.Kill();
+          if (child != null && !hwMonitorStopping && (monitorCPU || monitorGPU)) {
+            long startMs = Interlocked.Read(ref childStarted);
+            long hbMs, cpuMs, gpuMs, cpuStartMs, gpuStartMs, sleepMs;
+            GpuTelemetryState curGpuState;
+            lock (powerGate) {
+              hbMs = lastHeartbeatMs;
+              cpuMs = lastCpuTempMs;
+              gpuMs = lastGpuTempMs;
+              cpuStartMs = cpuMonitorEnabledAtMs;
+              gpuStartMs = gpuMonitorEnabledAtMs;
+              sleepMs = gpuLastSleepMs;
+              curGpuState = rawGpuState;
+            }
+            if ((!monitorCPU || (cpuMs > 0 && now - cpuMs <= 6000)) && (!monitorGPU || curGpuState == GpuTelemetryState.Sleeping || curGpuState == GpuTelemetryState.Disabled || (gpuMs > 0 && now - gpuMs <= 6000)))
+              sensorStallRestarts = 0;
+            bool heartbeatStalled = now - Math.Max(startMs, hbMs) > 20000;
+            bool cpuEligible = monitorCPU && (cpuMs > 0 || pawnIOState == "RUNNING");
+            bool cpuStalled = cpuEligible && now - Math.Max(Math.Max(startMs, cpuStartMs), cpuMs) > 20000;
+            bool gpuStalled = monitorGPU && curGpuState != GpuTelemetryState.Sleeping
+              && curGpuState != GpuTelemetryState.Disabled
+              && now - Math.Max(Math.Max(Math.Max(startMs, gpuStartMs), sleepMs), gpuMs) > 20000;
+            bool sensorStallAllowed = false;
+            if (!heartbeatStalled && (cpuStalled || gpuStalled) && sensorStallRestarts < 3) {
+              long backoffMs = sensorStallRestarts == 0 ? 0 : (sensorStallRestarts == 1 ? 60000 : 180000);
+              sensorStallAllowed = lastSensorStallRestartMs == 0 || now - lastSensorStallRestartMs >= backoffMs;
+            }
+            if (heartbeatStalled || sensorStallAllowed) {
+              string reason = heartbeatStalled ? "heartbeat stalled" : cpuStalled ? "CPU sensor stalled" : "GPU sensor stalled";
+              bool isSensorOnly = !heartbeatStalled;
+              uiContext?.Post(_ => {
+                if (monitorClosing || monitorSleeping || epoch != Volatile.Read(ref powerEpoch)
+                    || hwMonitorStopping || !ReferenceEquals(hwMonitorProcess, child)
+                    || !(monitorCPU || monitorGPU)) return;
+                long checkNow = monitorClock.ElapsedMilliseconds;
+                bool stillStalled;
+                lock (powerGate) {
+                  stillStalled = (heartbeatStalled && checkNow - Math.Max(Interlocked.Read(ref childStarted), lastHeartbeatMs) > 20000)
+                    || (cpuStalled && monitorCPU && (lastCpuTempMs > 0 || pawnIOState == "RUNNING")
+                        && checkNow - Math.Max(Math.Max(Interlocked.Read(ref childStarted), cpuMonitorEnabledAtMs), lastCpuTempMs) > 20000)
+                    || (gpuStalled && monitorGPU && rawGpuState != GpuTelemetryState.Sleeping && rawGpuState != GpuTelemetryState.Disabled
+                        && checkNow - Math.Max(Math.Max(Math.Max(Interlocked.Read(ref childStarted), gpuMonitorEnabledAtMs), gpuLastSleepMs), lastGpuTempMs) > 20000);
                 }
-              } catch (Exception ex) { Logger.Error(ex.Message); }
-            }, null);
+                if (!stillStalled) return;
+                if (isSensorOnly) {
+                  sensorStallRestarts++;
+                  lastSensorStallRestartMs = checkNow;
+                }
+                try {
+                  if (!child.HasExited) {
+                    Logger.Error($"Sensor reader stopped responding ({reason}). Restarting reader.");
+                    InvalidateReadings();
+                    child.Kill();
+                  }
+                } catch (Exception ex) { Logger.Error(ex.Message); }
+              }, null);
+            }
           }
         }
       } catch (Exception ex) { Logger.Error("Monitor: " + ex.Message); }
@@ -221,9 +321,28 @@ namespace OmenSuperHub {
       if (historyWindow == null || historyWindow.IsDisposed) {
         var names = new Dictionary<string,string>();
         foreach (var key in PresetOrder) names[key] = GetPresetDisplayName(key);
-        historyWindow = new MonitorHistoryForm(Path.Combine(MonitorRoot, "history"), names);
-        StudioUi.CaptionTheme(historyWindow);
-        try { historyWindow.Icon = Properties.Resources.smallfan; } catch { }
+        var window = new MonitorHistoryForm(Path.Combine(MonitorRoot, "history"), names);
+        StudioUi.CaptionTheme(window);
+        try { window.Icon = Properties.Resources.smallfan; } catch { }
+        Action onTheme = () => {
+          if (window.IsDisposed || window.Disposing) return;
+          Action apply = () => {
+            if (window.IsDisposed || window.Disposing) return;
+            window.ApplyTheme(StudioUi.IsLight);
+            StudioUi.ApplyWindowChrome(window);
+          };
+          if (window.InvokeRequired) { try { window.BeginInvoke(apply); } catch { } }
+          else apply();
+        };
+        StudioUi.ThemeChanged += onTheme;
+        int unsubscribed = 0;
+        Action cleanup = () => {
+          if (Interlocked.Exchange(ref unsubscribed, 1) == 0) StudioUi.ThemeChanged -= onTheme;
+          if (ReferenceEquals(historyWindow, window)) historyWindow = null;
+        };
+        window.FormClosed += (s, e) => cleanup();
+        window.Disposed += (s, e) => cleanup();
+        historyWindow = window;
       }
       historyWindow.ApplyTheme(StudioUi.IsLight);
       StudioUi.ApplyWindowChrome(historyWindow);

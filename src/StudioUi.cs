@@ -179,6 +179,7 @@ namespace OmenSuperHub {
 
     // Translucent Fluent 2 control fills (for GDI+ painting over Page or Card).
     internal static Color ControlFill => IsLight?Color.FromArgb(204,255,255,255):Color.FromArgb(16,255,255,255);
+    internal static Color SubSurface => IsLight?Hex(0xF6F7F9):Color.FromArgb(16,255,255,255);
     internal static Color ControlFillHover => IsLight?Color.FromArgb(224,246,246,246):Color.FromArgb(24,255,255,255);
     internal static Color ControlFillPressed => IsLight?Color.FromArgb(232,240,240,240):Color.FromArgb(9,255,255,255);
     internal static Color ControlFillDisabled => IsLight?Color.FromArgb(128,249,249,249):Color.FromArgb(11,255,255,255);
@@ -197,7 +198,7 @@ namespace OmenSuperHub {
     internal static Color Ink => IsLight?Hex(0x1A1A1A):Hex(0xFFFFFF);
     internal static Color Muted => IsLight?Hex(0x606060):Hex(0xC8C8C8);
     internal static Color Soft => IsLight?Hex(0x8A8A8A):Hex(0x9A9A9A);
-    internal static Color TextDisabled => IsLight?Hex(0x9E9E9E):Hex(0x707070);
+    internal static Color TextDisabled => IsLight?Hex(0x9E9E9E):Hex(0x8A8A8A);
 
     // Unified Fluent 2 typography, spacing, and sizing scale tokens.
     internal const float FontTitle     = 26f;
@@ -313,9 +314,72 @@ namespace OmenSuperHub {
     }
 
     static readonly object micaCacheLock=new object();
+    static readonly System.Diagnostics.Stopwatch micaClock=System.Diagnostics.Stopwatch.StartNew();
     static Bitmap micaCache;
     static bool micaCacheLight;
     static int micaCacheW, micaCacheH;
+    static int micaActiveHosts, micaCacheEpoch, micaReleaseExpectedEpoch;
+    static long micaReleaseDueMs;
+    static System.Threading.Timer micaReleaseTimer;
+
+    internal static void RegisterMicaHost() {
+      lock(micaCacheLock) {
+        micaActiveHosts++;
+        micaCacheEpoch++;
+        micaReleaseDueMs=long.MaxValue;
+        micaReleaseTimer?.Change(System.Threading.Timeout.Infinite,System.Threading.Timeout.Infinite);
+      }
+    }
+
+    internal static void UnregisterMicaHost(int releaseDelayMs=45000) {
+      lock(micaCacheLock) {
+        if(micaActiveHosts>0)micaActiveHosts--;
+        if(micaActiveHosts>0 || micaCache==null)return;
+        int captured=++micaCacheEpoch;
+        micaReleaseExpectedEpoch=captured;
+        if(releaseDelayMs<=0) {
+          micaReleaseDueMs=0;
+          ReleaseMicaCacheLocked();
+          return;
+        }
+        micaReleaseDueMs=micaClock.ElapsedMilliseconds+releaseDelayMs;
+        if(micaReleaseTimer==null) {
+          micaReleaseTimer=new System.Threading.Timer(OnMicaReleaseTimer,null,releaseDelayMs,System.Threading.Timeout.Infinite);
+        } else {
+          micaReleaseTimer.Change(releaseDelayMs,System.Threading.Timeout.Infinite);
+        }
+      }
+    }
+
+    static void OnMicaReleaseTimer(object state) {
+      lock(micaCacheLock) {
+        if(micaActiveHosts>0 || micaCache==null)return;
+        long rem=micaReleaseDueMs-micaClock.ElapsedMilliseconds;
+        if(rem>40) {
+          // Stale queued timer callback from an earlier idle cycle: re-arm for exact remaining deadline.
+          try { micaReleaseTimer?.Change((int)Math.Min(int.MaxValue,rem),System.Threading.Timeout.Infinite); } catch { }
+          return;
+        }
+        if(micaCacheEpoch==micaReleaseExpectedEpoch)ReleaseMicaCacheLocked();
+      }
+    }
+
+    static void ReleaseMicaCacheLocked() {
+      micaCache?.Dispose();
+      micaCache=null;
+      micaCacheW=micaCacheH=0;
+    }
+
+    internal static void ReleaseMicaCacheImmediate() {
+      lock(micaCacheLock) {
+        micaCacheEpoch++;
+        micaReleaseTimer?.Change(System.Threading.Timeout.Infinite,System.Threading.Timeout.Infinite);
+        ReleaseMicaCacheLocked();
+      }
+    }
+
+    internal static bool HasMicaCache { get { lock(micaCacheLock) return micaCache!=null; } }
+
     static void RenderMicaRaw(Graphics g,float w,float h) {
       using(var bg=new SolidBrush(Page))g.FillRectangle(bg,0,0,w,h);
       using(var p=new GraphicsPath()) {
@@ -334,20 +398,21 @@ namespace OmenSuperHub {
       }
     }
 
-    static Bitmap GetMicaBitmap(int pxW,int pxH,float sx,float sy,float logicalW,float logicalH) {
+    static Bitmap GetMicaBitmapLocked(int pxW,int pxH,float sx,float sy,float logicalW,float logicalH) {
       bool curLight=IsLight;
-      lock(micaCacheLock) {
-        if(micaCache!=null && micaCacheLight==curLight && micaCacheW==pxW && micaCacheH==pxH) return micaCache;
-        var bmp=new Bitmap(pxW,pxH,PixelFormat.Format32bppPArgb);
-        using(var bg=Graphics.FromImage(bmp)) {
-          bg.ScaleTransform(sx,sy);
-          bg.SmoothingMode=SmoothingMode.AntiAlias;
-          RenderMicaRaw(bg,logicalW,logicalH);
-        }
-        micaCache?.Dispose();
-        micaCache=bmp; micaCacheLight=curLight; micaCacheW=pxW; micaCacheH=pxH;
-        return micaCache;
+      micaCacheEpoch++;
+      if(micaActiveHosts>0)
+        micaReleaseTimer?.Change(System.Threading.Timeout.Infinite,System.Threading.Timeout.Infinite);
+      if(micaCache!=null && micaCacheLight==curLight && micaCacheW==pxW && micaCacheH==pxH) return micaCache;
+      var bmp=new Bitmap(pxW,pxH,PixelFormat.Format32bppPArgb);
+      using(var bg=Graphics.FromImage(bmp)) {
+        bg.ScaleTransform(sx,sy);
+        bg.SmoothingMode=SmoothingMode.AntiAlias;
+        RenderMicaRaw(bg,logicalW,logicalH);
       }
+      micaCache?.Dispose();
+      micaCache=bmp; micaCacheLight=curLight; micaCacheW=pxW; micaCacheH=pxH;
+      return micaCache;
     }
 
     // Subtle Mica ambient desktop tint positioned to keep the x=180 nav boundary seamless (cached 1:1 physical bitmap, clip-culled).
@@ -356,19 +421,21 @@ namespace OmenSuperHub {
         int pxW=Math.Max(1,(int)Math.Round(w*sx));
         int pxH=Math.Max(1,(int)Math.Round(h*sy));
         if(pxW<=4096 && pxH<=2560) {
-          var bmp=GetMicaBitmap(pxW,pxH,sx,sy,w,h);
-          var st=g.Save();
-          try {
-            g.ResetTransform();
-            int ox=(int)Math.Round(tx), oy=(int)Math.Round(ty);
-            var clip=Rectangle.Ceiling(g.ClipBounds);
-            var full=new Rectangle(ox,oy,pxW,pxH);
-            var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(full,clip) : full;
-            if(inter.Width>0 && inter.Height>0) {
-              var src=new Rectangle(inter.X-ox,inter.Y-oy,inter.Width,inter.Height);
-              g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
-            }
-          } finally { g.Restore(st); }
+          lock(micaCacheLock) {
+            var bmp=GetMicaBitmapLocked(pxW,pxH,sx,sy,w,h);
+            var st=g.Save();
+            try {
+              g.ResetTransform();
+              int ox=(int)Math.Round(tx), oy=(int)Math.Round(ty);
+              var clip=Rectangle.Ceiling(g.ClipBounds);
+              var full=new Rectangle(ox,oy,pxW,pxH);
+              var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(full,clip) : full;
+              if(inter.Width>0 && inter.Height>0) {
+                var src=new Rectangle(inter.X-ox,inter.Y-oy,inter.Width,inter.Height);
+                g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
+              }
+            } finally { g.Restore(st); }
+          }
           return;
         }
       }
@@ -383,26 +450,28 @@ namespace OmenSuperHub {
         int srcX=Math.Max(0,Math.Min(pxW-1,(int)Math.Round(188f*sx)));
         int copyW=pxW-srcX;
         if(copyW>0 && pxW<=4096 && pxH<=2560) {
-          var bmp=GetMicaBitmap(pxW,pxH,sx,sy,1032f,674f);
-          var st=g.Save();
-          try {
-            g.ResetTransform();
-            int dstX=(int)Math.Round(tx), dstY=(int)Math.Round(ty);
-            var clip=Rectangle.Ceiling(g.ClipBounds);
-            var micaRect=new Rectangle(dstX,dstY,copyW,pxH);
-            var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(micaRect,clip) : micaRect;
-            if(inter.Width>0 && inter.Height>0) {
-              var src=new Rectangle(srcX+(inter.X-dstX),inter.Y-dstY,inter.Width,inter.Height);
-              g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
-            }
-            int totalPxH=(int)Math.Ceiling((totalHeightLogical+24f)*sy);
-            if(totalPxH>pxH) {
-              var lower=new Rectangle(dstX,dstY+pxH,copyW+8,totalPxH-pxH+8);
-              var lowerInter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(lower,clip) : lower;
-              if(lowerInter.Width>0 && lowerInter.Height>0)
-                using(var bg=new SolidBrush(Page)) g.FillRectangle(bg,lowerInter);
-            }
-          } finally { g.Restore(st); }
+          lock(micaCacheLock) {
+            var bmp=GetMicaBitmapLocked(pxW,pxH,sx,sy,1032f,674f);
+            var st=g.Save();
+            try {
+              g.ResetTransform();
+              int dstX=(int)Math.Round(tx), dstY=(int)Math.Round(ty);
+              var clip=Rectangle.Ceiling(g.ClipBounds);
+              var micaRect=new Rectangle(dstX,dstY,copyW,pxH);
+              var inter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(micaRect,clip) : micaRect;
+              if(inter.Width>0 && inter.Height>0) {
+                var src=new Rectangle(srcX+(inter.X-dstX),inter.Y-dstY,inter.Width,inter.Height);
+                g.DrawImage(bmp,inter,src,GraphicsUnit.Pixel);
+              }
+              int totalPxH=(int)Math.Ceiling((totalHeightLogical+24f)*sy);
+              if(totalPxH>pxH) {
+                var lower=new Rectangle(dstX,dstY+pxH,copyW+8,totalPxH-pxH+8);
+                var lowerInter=clip.Width>0 && clip.Height>0 ? Rectangle.Intersect(lower,clip) : lower;
+                if(lowerInter.Width>0 && lowerInter.Height>0)
+                  using(var bg=new SolidBrush(Page)) g.FillRectangle(bg,lowerInter);
+              }
+            } finally { g.Restore(st); }
+          }
           return;
         }
       }
@@ -411,6 +480,33 @@ namespace OmenSuperHub {
       g.TranslateTransform(-188,0);
       RenderMicaRaw(g,1032,674);
       g.Restore(saved);
+    }
+
+    // Paint exact slice of the cached 1032x674 Mica canvas for child controls on the main ControlCenter page (uses control's own DPI to avoid cross-monitor cursor drift).
+    internal static void PaintMicaControlBackdrop(Graphics g, Control ctrl, float dpiScale = 0f) {
+      if (ctrl != null && ctrl.Parent != null && !SystemInformation.HighContrast) {
+        var st = g.Save();
+        try {
+          g.ResetTransform();
+          float scale = dpiScale > 0.25f ? dpiScale : (g.DpiX > 0 ? g.DpiX / 96f : Dpi());
+          int pxW = Math.Max(1, (int)Math.Round(1032f * scale));
+          int pxH = Math.Max(1, (int)Math.Round(674f * scale));
+          if (pxW <= 4096 && pxH <= 2560) {
+            lock (micaCacheLock) {
+              var bmp = GetMicaBitmapLocked(pxW, pxH, scale, scale, 1032f, 674f);
+              int ox = ctrl.Left, oy = ctrl.Top;
+              var src = new Rectangle(ox, oy, ctrl.Width, ctrl.Height);
+              var clamped = Rectangle.Intersect(new Rectangle(0, 0, pxW, pxH), src);
+              if (clamped.Width > 0 && clamped.Height > 0) {
+                var dst = new Rectangle(clamped.X - ox, clamped.Y - oy, clamped.Width, clamped.Height);
+                g.DrawImage(bmp, dst, clamped, GraphicsUnit.Pixel);
+                return;
+              }
+            }
+          }
+        } finally { g.Restore(st); }
+      }
+      using (var bg = new SolidBrush(ctrl?.BackColor ?? Page)) g.FillRectangle(bg, ctrl?.ClientRectangle ?? Rectangle.Empty);
     }
 
     internal static GraphicsPath Round(float x,float y,float w,float h,float radius) {
@@ -464,9 +560,79 @@ namespace OmenSuperHub {
     static readonly string NumFace=FontFamily.Families.Any(f=>f.Name=="Segoe UI Semibold")?"Segoe UI Semibold":"Segoe UI";
     static float Ascent(Font f) => f.Size*f.FontFamily.GetCellAscent(f.Style)/f.FontFamily.GetEmHeight(f.Style);
 
+    // Unified pixel-based font factory so sub-windows match ControlCenter visual scale across all DPIs.
+    internal static Font MakeUiFont(float px, float dpiScale, bool bold = false, string face = "Microsoft YaHei UI") {
+      return new Font(face, Math.Max(8f, (float)Math.Round(px * dpiScale)), bold ? FontStyle.Bold : FontStyle.Regular, GraphicsUnit.Pixel);
+    }
+
+    // Thermal severity level with 2°C hysteresis; advance on sample update, read during paint.
+    internal static int AdvanceThermalLevel(double? temp, double warnAt, double dangerAt, int prevLevel) {
+      if (!temp.HasValue) return 0;
+      double v = temp.Value;
+      if (prevLevel == 2) return v < dangerAt - 2.0 ? (v >= warnAt - 2.0 ? 1 : 0) : 2;
+      if (prevLevel == 1) return v >= dangerAt ? 2 : (v < warnAt - 2.0 ? 0 : 1);
+      return v >= dangerAt ? 2 : (v >= warnAt ? 1 : 0);
+    }
+
+    internal static Color ThermalColorForLevel(double? temp, double warnAt, double dangerAt, int level, Color normalColor) {
+      if (!temp.HasValue || level <= 0) return normalColor;
+      double v = temp.Value;
+      if (level == 2) {
+        float t = (float)Math.Max(0.0, Math.Min(1.0, (v - (dangerAt - 2.0)) / 4.0));
+        return StudioAnimator.LerpColor(Warn, Danger, Math.Max(0.55f, t));
+      }
+      float tw = (float)Math.Max(0.0, Math.Min(1.0, (v - (warnAt - 2.0)) / 4.0));
+      return StudioAnimator.LerpColor(normalColor, Warn, Math.Max(0.50f, tw));
+    }
+
+    // Convenience helper combining level progression and color calculation.
+    internal static Color ThermalColor(double? temp, double warnAt, double dangerAt, Color normalColor, ref int prevLevel) {
+      prevLevel = AdvanceThermalLevel(temp, warnAt, dangerAt, prevLevel);
+      return ThermalColorForLevel(temp, warnAt, dangerAt, prevLevel, normalColor);
+    }
+
+    static readonly StringFormat TypographicFormat = (StringFormat)StringFormat.GenericTypographic.Clone();
+
+    // Clean empty-state metric placeholder (two soft dots + unit) instead of a thick 50px em-dash bar.
+    internal static float MetricEmpty(Graphics g, string unit, float x, float baseline, float size, float unitSize) {
+      float r = Math.Max(2.0f, Math.Min(3.4f, size * 0.105f));
+      float cy = baseline - Math.Max(unitSize * 0.36f, size * 0.24f);
+      Color dotC = Color.FromArgb(IsLight ? 115 : 105, Soft);
+      Dot(g, dotC, x + r + 1f, cy, r);
+      Dot(g, dotC, x + r * 4.4f + 1f, cy, r);
+      float w = r * 5.6f + 2f;
+      if (!string.IsNullOrEmpty(unit)) {
+        var fmt = TypographicFormat;
+        if (TryGetAxisTransform(g, out float sx, out float sy, out float tx, out float ty)) {
+          var uf = GetCachedFont("Segoe UI", unitSize * sy, FontStyle.Regular, out bool ownU);
+          try {
+            float pxX = (float)Math.Round((x + w + size * 0.14f) * sx + tx);
+            float pxBase = (float)Math.Round(baseline * sy + ty);
+            var st = g.Save();
+            try {
+              g.ResetTransform();
+              g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
+              using (var ub = new SolidBrush(Soft)) g.DrawString(unit, uf, ub, pxX, pxBase - Ascent(uf), fmt);
+            } finally { g.Restore(st); }
+          } finally { if (ownU) uf.Dispose(); }
+        } else {
+          var uf = GetCachedFont("Segoe UI", unitSize, FontStyle.Regular, out bool ownU);
+          try { using (var ub = new SolidBrush(Soft)) g.DrawString(unit, uf, ub, x + w + size * 0.14f, baseline - Ascent(uf), fmt); }
+          finally { if (ownU) uf.Dispose(); }
+        }
+      }
+      return w;
+    }
+
+    internal static float MetricOrEmpty(Graphics g, string value, string unit, float x, float baseline, float size, float unitSize, Color ink) {
+      return string.IsNullOrEmpty(value)
+        ? MetricEmpty(g, unit, x, baseline, size, unitSize)
+        : Metric(g, value, unit, x, baseline, size, unitSize, ink);
+    }
+
     // Baseline-aligned Fluent 2 KPI metric rendered at native physical pixel size (zero transform blur).
     internal static float Metric(Graphics g,string value,string unit,float x,float baseline,float size,float unitSize,Color ink) {
-      var fmt=StringFormat.GenericTypographic;
+      var fmt=TypographicFormat;
       var numStyle=NumFace=="Segoe UI"?FontStyle.Bold:FontStyle.Regular;
       if(TryGetAxisTransform(g,out float sx,out float sy,out float tx,out float ty)) {
         var vf=GetCachedFont(NumFace,size*sy,numStyle,out bool ownV);
@@ -696,7 +862,7 @@ namespace OmenSuperHub {
           g.ResetTransform();
           g.TextRenderingHint=TextRenderingHint.AntiAliasGridFit;
           using(var br=new SolidBrush(color))
-          using(var fmt=new StringFormat(StringFormat.GenericTypographic){
+          using(var fmt=new StringFormat(TypographicFormat){
             Alignment=StringAlignment.Center,LineAlignment=StringAlignment.Center,
             FormatFlags=StringFormatFlags.NoWrap|StringFormatFlags.NoClip
           }) {
@@ -914,7 +1080,7 @@ namespace OmenSuperHub {
   internal sealed class StudioButton : Button {
     internal string Glyph;
     internal string Subtitle;
-    internal bool FlatRail, Primary, Profile, Keycaps, ExternalMark, CheckChip;
+    internal bool FlatRail, Primary, Profile, Keycaps, ExternalMark, CheckChip, MicaBackdrop, DraftDot;
     internal bool Switch { get; set; }
     internal Color? Swatch;
     internal Func<StudioButton,RectangleF?> ExternalRailPill;
@@ -977,7 +1143,8 @@ namespace OmenSuperHub {
     protected override void OnMouseUp(MouseEventArgs e){base.OnMouseUp(e);down=false;Invalidate();}
     protected override void OnPaint(PaintEventArgs e) {
       var g=e.Graphics;
-      using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
+      if(MicaBackdrop) PaintMicaControlBackdrop(g,this,dpi);
+      else using(var bg=new SolidBrush(BackColor))g.FillRectangle(bg,ClientRectangle);
       StudioUi.Begin(g,dpi);
       float w=Width/dpi,h=Height/dpi, r=Profile?CardRadius:ControlRadius;
 
@@ -1012,9 +1179,10 @@ namespace OmenSuperHub {
         bool icon=!string.IsNullOrEmpty(Glyph);
         if(icon) StudioUi.Icon(g,Glyph,navSel?Mint:(Switch?Muted:ink),15,(h-16)/2,16);
         float start=icon?40:12;
-        float rightPad=Switch?50:ExternalMark?24:6;
+        float rightPad=Switch?50:ExternalMark?24:DraftDot?22:6;
         Label(g,Text,start,0,w-start-rightPad,h,FontBody,ink,false,StringAlignment.Near);
         if(ExternalMark) StudioUi.Icon(g,"external",Soft,w-22,(h-12)/2,12);
+        else if(DraftDot && !Switch) Dot(g,Warn,w-14,h/2f,3.5f);
         if(Switch) {
           float sx=w-42, cy=h/2;
           float t=Math.Max(0f,Math.Min(1f,switchT));

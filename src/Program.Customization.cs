@@ -65,9 +65,12 @@ namespace OmenSuperHub {
     }
 
     static void LoadBoundCurve(CurveEntry curve) {
+      if (curve == null) throw new InvalidDataException("未找到指定的曲线。");
+      FanCurveProfile.ValidateSafeCurve(curve.RawProfile);
       LoadFanConfigFromProfile(curve.RawProfile);
       activeCurve = curve;
       curveError = null;
+      originalCurveWarning = null;
       if (libraryMenu != null) UpdateCheckedState("fanTableGroup", null, libraryMenu);
     }
 
@@ -98,13 +101,93 @@ namespace OmenSuperHub {
       LoadFallbackFanCurve();
     }
 
+    static void ReadPersistedCurveBinding(string slot, out string curveId, out string curveName) {
+      curveId = null;
+      curveName = null;
+      if (!CurveLibrary.Slots.Contains(slot) || !IntegratedEntry.IsInteractiveSession()) return;
+      try {
+        var lib = ReadCurveLibraryFast();
+        string id = lib?.Binding(slot);
+        if (!string.IsNullOrEmpty(id)) {
+          curveId = id;
+          curveName = lib.Find(id)?.Name ?? id;
+        }
+      } catch {
+        // Keep activeCurve fallback if library file is temporarily unreadable.
+        if (activeCurve != null && slot == currentPreset) {
+          curveId = activeCurve.Id;
+          curveName = activeCurve.Name;
+        }
+      }
+    }
+
+    static bool TryRestoreCurveBindingCompensation(string slot, string previousCurveId, out string error) {
+      error = null;
+      if (string.IsNullOrEmpty(previousCurveId) || !CurveLibrary.Slots.Contains(slot)) {
+        error = "无效的原绑定槽位或曲线 ID。";
+        return false;
+      }
+      try {
+        InvalidateCurveCache();
+        var lib = ReadCurveLibraryFast();
+        if (lib == null) {
+          error = "未找到曲线库文件 FanCurves.json。";
+          return false;
+        }
+        if (lib.Find(previousCurveId) == null) {
+          error = "原绑定曲线已不存在。";
+          return false;
+        }
+        if (!lib.RestoreBindingRaw(slot, previousCurveId)) {
+          error = "该预设已被绑定为其他曲线，未覆盖新绑定。";
+          return false;
+        }
+        InvalidateCurveCache();
+        var verify = ReadCurveLibraryFast();
+        if (!string.Equals(verify?.Binding(slot), previousCurveId, StringComparison.Ordinal)) {
+          error = "回读验证未命中原绑定 ID。";
+          return false;
+        }
+        return true;
+      } catch (Exception ex) {
+        InvalidateCurveCache();
+        error = ex.Message;
+        Logger.Error("FanCurves.json rollback failed: " + ex.Message);
+        return false;
+      }
+    }
+
     static void BindFanCurve(CurveLibrary lib, string slot, string id) {
+      CurveEntry target = id == null ? null : lib.Find(id);
+      FanCurveProfile fallbackProfile = null;
+      bool needsLegacyMigration = false;
+      string fallbackKey = fanTable == "silent" ? "silent" : fanTable == "custom" ? "custom" : "cool";
+
+      if (id != null) {
+        if (target == null) throw new InvalidDataException("未找到指定的曲线。");
+        FanCurveProfile.ValidateSafeCurve(target.RawProfile);
+      } else if (slot == currentPreset) {
+        // Transactional guard (P1-05-A): read & validate original fallback curve BEFORE clearing disk binding.
+        if (!TryReadValidatedOriginalCurve(fallbackKey + ".txt", out fallbackProfile, out needsLegacyMigration, out string readErr))
+          throw new InvalidDataException(readErr ?? "无法加载预设原曲线，已保留当前曲线库绑定。");
+      }
+
       lib.Bind(slot, id);
       InvalidateCurveCache();
       if (slot != currentPreset) return;
       curveError = null;
-      if (id == null) LoadFallbackFanCurve();
-      else LoadBoundCurve(lib.Find(id));
+      originalCurveWarning = null;
+      if (id == null) {
+        activeCurve = null;
+        LoadFanConfigFromProfile(fallbackProfile);
+        if (needsLegacyMigration)
+          TryAtomicMigrateLegacyCurve(Path.Combine(AppDomain.CurrentDomain.BaseDirectory, fallbackKey + ".txt"), fallbackProfile);
+        if (libraryMenu != null)
+          UpdateCheckedState("fanTableGroup", fallbackKey == "silent" ? Strings.FanSilentMode :
+            fallbackKey == "custom" ? Strings.FanCustomMode : Strings.FanCoolMode);
+      } else {
+        LoadBoundCurve(target);
+      }
       NotifyControlStateChanged();
     }
 
@@ -124,11 +207,28 @@ namespace OmenSuperHub {
       }
     }
 
-    static bool SelectOriginalCurve() {
-      if (!CurveLibrary.Slots.Contains(currentPreset) || activeCurveName == null) return true;
+    static bool TrySelectOriginalCurve(out string error, out string previousCurveId, string expectedCurveId = null, bool enforceExpectedCurveId = false) {
+      error = null;
+      previousCurveId = null;
+      if (!CurveLibrary.Slots.Contains(currentPreset)) {
+        if (enforceExpectedCurveId && !string.IsNullOrEmpty(expectedCurveId)) {
+          error = "当前预设已不再绑定目标曲线，操作已取消。";
+          return false;
+        }
+        activeCurve = null;
+        curveError = null;
+        return true;
+      }
       try {
+        // Always check persisted binding in FanCurves.json (even if activeCurve is null after a rejected/fallback load, P1-04).
         var lib = ReadCurveLibraryFast();
-        if (lib != null) {
+        string persistedId = lib?.Binding(currentPreset);
+        if (enforceExpectedCurveId && !string.Equals(persistedId, expectedCurveId, StringComparison.Ordinal)) {
+          error = "曲线绑定已变更，本次解绑已取消，请确认后重试。";
+          return false;
+        }
+        previousCurveId = persistedId;
+        if (!string.IsNullOrEmpty(persistedId)) {
           lib.Bind(currentPreset, null);
           InvalidateCurveCache();
         }
@@ -137,9 +237,15 @@ namespace OmenSuperHub {
         return true;
       } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) {
         InvalidateCurveCache();
-        MessageBox.Show(ex.Message, "无法解除曲线分配", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        error = ex.Message;
         return false;
       }
+    }
+
+    static bool SelectOriginalCurve() {
+      if (TrySelectOriginalCurve(out string error, out _)) return true;
+      StudioDialog.Show(DialogOwner, error, "无法解除曲线分配", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+      return false;
     }
 
     static void OpenCurveLibrary() {
@@ -156,13 +262,13 @@ namespace OmenSuperHub {
         using (var dialog = new CurveLibraryForm(lib, slots, currentPreset,
             (slot,id) => BindFanCurve(lib,slot,id), CurveCpuMax,CurveGpuMax,CurveFanMax,false)) {
           current = libraryDialog = dialog;
-          dialog.ShowDialog();
+          dialog.ShowDialog(DialogOwner);
         }
         InvalidateCurveCache();
         var entry = lib.Find(lib.Binding(currentPreset));
         if (entry != null && entry.Id == activeCurve?.Id) activeCurve = entry;
       } catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) {
-        MessageBox.Show(ex.Message, "风扇曲线库", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        StudioDialog.Show(DialogOwner, ex.Message, "风扇曲线库", MessageBoxButtons.OK, MessageBoxIcon.Warning);
       } finally {
         if (current != null && ReferenceEquals(libraryDialog, current)) libraryDialog = null;
       }
@@ -216,7 +322,7 @@ namespace OmenSuperHub {
 
     static void ChooseOverlayStyle() {
       using(var dialog=new OverlayStyleForm(floatingBarBg,textSize,false)) {
-        if(dialog.ShowDialog()!=DialogResult.OK || dialog.Selection==floatingBarBg)return;
+        if(dialog.ShowDialog(DialogOwner)!=DialogResult.OK || dialog.Selection==floatingBarBg)return;
         floatingBarBg=dialog.Selection;
         MonitorOverlay.StyleKey=floatingBarBg;
         SaveConfig("FloatingBarBg");
@@ -270,7 +376,7 @@ namespace OmenSuperHub {
           choice.Click += (s,e) => {
             try { apply(lib,id); }
             catch (Exception ex) when (ex is IOException || ex is UnauthorizedAccessException || ex is InvalidDataException) {
-              MessageBox.Show(ex.Message, "切换曲线失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+              StudioDialog.Show(null, ex.Message, "切换曲线失败", MessageBoxButtons.OK, MessageBoxIcon.Warning);
             }
           };
           menu.DropDownItems.Add(choice);

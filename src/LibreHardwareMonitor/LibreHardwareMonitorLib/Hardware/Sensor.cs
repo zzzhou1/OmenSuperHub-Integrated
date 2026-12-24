@@ -61,15 +61,17 @@ internal class Sensor : ISensor
         _settings = settings;
         _defaultName = name;
         _name = settings.GetValue(new Identifier(Identifier, "name").ToString(), name);
-        _trackMinMax = !disableHistory;
-        if (disableHistory)
+        bool noHistory = disableHistory || (settings != null && settings.GetValue("osh.disableHistory", "0") == "1");
+        _trackMinMax = !noHistory;
+        if (noHistory)
         {
             _valuesTimeWindow = TimeSpan.Zero;
         }
-
-        GetSensorValuesFromSettings();
-
-        hardware.Closing += delegate { SetSensorValuesToSettings(); };
+        else
+        {
+            GetSensorValuesFromSettings();
+            hardware.Closing += delegate { SetSensorValuesToSettings(); };
+        }
     }
 
     public IControl Control { get; internal set; }

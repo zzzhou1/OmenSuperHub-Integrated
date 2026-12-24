@@ -22,14 +22,16 @@ namespace OmenSuperHub {
       } catch(Exception e) when(e is IOException || e is UnauthorizedAccessException || e is Newtonsoft.Json.JsonException ||
           e is FormatException || e is ArgumentException || e is OverflowException || e is InvalidCastException) {return null;}
     }
-    internal static List<MonitorSample> Recent(string root,double now) {
+    internal static List<MonitorSample> Recent(string root,double now,int windowSeconds=60) {
+      int span=Math.Max(60,Math.Min(300,windowSeconds));
       var result=new List<MonitorSample>();
       foreach(var day in new[]{DateTime.Today.AddDays(-1),DateTime.Today}) {
-        if(day!=DateTime.Today && DateTime.Now.TimeOfDay.TotalSeconds>65)continue;
+        if(day!=DateTime.Today && DateTime.Now.TimeOfDay.TotalSeconds>span+10)continue;
         try {
           string path=Path.Combine(root,"history",day.ToString("yyyy-MM-dd",CultureInfo.InvariantCulture)+".csv");
           using(var file=File.Open(path,FileMode.Open,FileAccess.Read,FileShare.ReadWrite|FileShare.Delete)) {
-            file.Position=Math.Max(0,file.Length-16384);
+            int tailBytes=span>60?65536:16384;
+            file.Position=Math.Max(0,file.Length-tailBytes);
             using(var reader=new StreamReader(file)) {
               reader.ReadLine(); // header or truncated first line
               for(string line;(line=reader.ReadLine())!=null;) {
@@ -38,7 +40,7 @@ namespace OmenSuperHub {
                 double? Read(int i) => double.TryParse(v[i],NumberStyles.Float,CultureInfo.InvariantCulture,out double n)
                   && n>=0 && n<=253402300800d?(double?)n:null;
                 var ts=Read(0);
-                if(!ts.HasValue || ts<now-60 || ts>now || result.Count>0 && ts<=result.Last().Ts)continue;
+                if(!ts.HasValue || ts<now-span || ts>now || result.Count>0 && ts<=result.Last().Ts)continue;
                 result.Add(new MonitorSample{Ts=ts.Value,CpuTemp=Read(2),GpuTemp=Read(3),CpuPower=Read(4),GpuPower=Read(5)});
               }
             }
@@ -54,34 +56,61 @@ namespace OmenSuperHub {
     readonly float dpi;
     internal bool Power {get;private set;}
     internal bool Frozen {get;private set;}
+    internal int WindowSeconds {get;private set;}=60;
+    internal bool MicaBackdrop {get;set;}
     internal int Count => points.Count;
     double end;
     int hoverX=-1;
     bool inPlot;
     double? hoveredTs;
-    MonitorSample latest;
-    const int LeftX=24,RightX=478,TopY=114,BottomY=230;
+    MonitorSample latest, frozenLatest;
+    int cpuSevLevel, gpuSevLevel;
+    const int LeftX=24,RightX=470,TopY=104,BottomY=272;
     internal CenterTrend(float scale) {
       dpi=scale;BackColor=Page;DoubleBuffered=true;
-      AccessibleName="最近一分钟 CPU 与 GPU 趋势";Cursor=Cursors.Cross;
+      AccessibleName="最近 CPU 与 GPU 趋势";Cursor=Cursors.Cross;
     }
-    internal void Seed(List<MonitorSample> rows) {points.Clear();points.AddRange(rows);hoveredTs=null;}
+    internal void Seed(List<MonitorSample> rows) {
+      points.Clear();
+      if(rows!=null)points.AddRange(rows);
+      hoveredTs=null;
+      var last=points.Count>0?points[points.Count-1]:null;
+      cpuSevLevel=AdvanceThermalLevel(last?.CpuTemp,85.0,95.0,0);
+      gpuSevLevel=AdvanceThermalLevel(last?.GpuTemp,78.0,88.0,0);
+      Invalidate();
+    }
+    internal void SetWindowSeconds(int seconds) {
+      int next=seconds>=300?300:60;
+      if(WindowSeconds==next)return;
+      WindowSeconds=next;
+      hoveredTs=null;
+      Invalidate();
+    }
     internal void UpdateSample(MonitorSample sample,double now) {
       if(Frozen)return;
       latest=sample;end=now;
+      cpuSevLevel=AdvanceThermalLevel(sample?.CpuTemp,85.0,95.0,cpuSevLevel);
+      gpuSevLevel=AdvanceThermalLevel(sample?.GpuTemp,78.0,88.0,gpuSevLevel);
       if(sample!=null && sample.Ts>0 && (points.Count==0 || points.Last().Ts<sample.Ts))points.Add(sample);
-      points.RemoveAll(p=>p.Ts<end-60 || p.Ts>end+1);
-      if(points.Count>120)points.RemoveRange(0,points.Count-120);
+      points.RemoveAll(p=>p.Ts<end-305 || p.Ts>end+1);
+      if(points.Count>360)points.RemoveRange(0,points.Count-360);
       if(inPlot)hoveredTs=PickAt(hoverX)?.Ts;
       Invalidate();
     }
     internal void ChangeMode(bool power){Power=power;Invalidate();}
-    internal void Freeze(bool value){Frozen=value;Invalidate();}
+    internal void Freeze(bool value){
+      if(Frozen==value)return;
+      Frozen=value;
+      frozenLatest=value?latest:null;
+      Invalidate();
+    }
     MonitorSample PickAt(int x) {
       if(x<0 || points.Count==0)return null;
+      double minTs=end-WindowSeconds;
       MonitorSample best=null;
       float bestDist=float.MaxValue;
       foreach(var p in points) {
+        if(p.Ts<minTs)continue;
         float dist=Math.Abs(X(p)-x);
         if(dist<bestDist){bestDist=dist;best=p;}
       }
@@ -105,10 +134,11 @@ namespace OmenSuperHub {
       if(inPlot || hoveredTs.HasValue){inPlot=false;hoverX=-1;hoveredTs=null;Invalidate();}
     }
     double? Reading(MonitorSample s,bool gpu) => s==null?null:Power?(gpu?s.GpuPower:s.CpuPower):(gpu?s.GpuTemp:s.CpuTemp);
-    float X(MonitorSample s) => RightX-(float)Math.Max(0,end-s.Ts)*(RightX-LeftX)/60f;
+    float X(MonitorSample s) => RightX-(float)Math.Max(0,end-s.Ts)*(RightX-LeftX)/(float)WindowSeconds;
 
     void ComputeRange(out int yMin,out int yMax) {
       double lo=double.MaxValue, hi=double.MinValue;
+      double minTs=end-WindowSeconds;
       void Scan(MonitorSample s) {
         if(s==null)return;
         for(int k=0;k<2;k++) {
@@ -119,11 +149,11 @@ namespace OmenSuperHub {
           }
         }
       }
-      foreach(var p in points)Scan(p);
+      foreach(var p in points) if(p.Ts>=minTs) Scan(p);
       Scan(latest);
       if(Power) {
         yMin=0;
-        yMax=hi>double.MinValue?Math.Max(40,20*(int)Math.Ceiling((hi+8.0)/20.0)):80;
+        yMax=hi>double.MinValue?Math.Max(40,20*(int)Math.Ceiling((hi+5.0)/20.0)):80;
         if(yMax>400)yMax=400;
         return;
       }
@@ -131,9 +161,9 @@ namespace OmenSuperHub {
         yMin=20;yMax=100;
         return;
       }
-      yMin=Math.Max(0,10*(int)Math.Floor((lo-8.0)/10.0));
-      yMax=Math.Min(120,10*(int)Math.Ceiling((hi+8.0)/10.0));
-      while(yMax-yMin<30) {
+      yMin=Math.Max(0,10*(int)Math.Floor((lo-3.0)/10.0));
+      yMax=Math.Min(120,10*(int)Math.Ceiling((hi+3.0)/10.0));
+      while(yMax-yMin<20) {
         if(yMax+10<=120)yMax+=10;
         else if(yMin-10>=0)yMin-=10;
         else break;
@@ -154,21 +184,31 @@ namespace OmenSuperHub {
       latestVal=null;
       var cur=new List<PointF>();
       double prev=0;
-      MonitorSample lastSample=points.Count>0?points.Last():null;
+      double minTs=end-WindowSeconds;
+      double maxGap=WindowSeconds>=300?12.0:6.5;
+      MonitorSample liveRef=Frozen?frozenLatest:latest;
+      bool showLatest=liveRef!=null;
+      MonitorSample lastSample=null;
+      if(showLatest) {
+        for(int i=points.Count-1;i>=0;i--) {
+          if(points[i].Ts>=minTs){lastSample=points[i];break;}
+        }
+      }
       foreach(var s in points) {
+        if(s.Ts<minTs)continue;
         var n=Reading(s,gpu);
-        if(s.Ts-prev>6.5 || !n.HasValue) {
+        if(s.Ts-prev>maxGap || !n.HasValue) {
           if(cur.Count>0){segments.Add(cur.ToArray());cur.Clear();}
         }
         prev=s.Ts;
         if(!n.HasValue)continue;
         var pt=new PointF(X(s),MapY(n.Value,yMin,yMax));
         cur.Add(pt);
-        if(s==lastSample){latestMarker=pt;latestVal=n.Value;}
+        if(lastSample!=null && s==lastSample){latestMarker=pt;latestVal=n.Value;}
         if(picked!=null && s==picked)pickedMarker=pt;
       }
       if(cur.Count>0)segments.Add(cur.ToArray());
-      if(!latestVal.HasValue)latestVal=Reading(latest,gpu);
+      if(showLatest && !latestVal.HasValue)latestVal=Reading(liveRef,gpu);
     }
 
     static void FillArea(Graphics g,List<PointF[]> segments,Color c,int topAlpha) {
@@ -203,28 +243,37 @@ namespace OmenSuperHub {
 
     protected override void OnPaint(PaintEventArgs e) {
       var g=e.Graphics;
-      using(var bg=new SolidBrush(Page))g.FillRectangle(bg,ClientRectangle);
+      if(MicaBackdrop) PaintMicaControlBackdrop(g,this,dpi);
+      else using(var bg=new SolidBrush(Page))g.FillRectangle(bg,ClientRectangle);
       Begin(g,dpi);
       float cardW=Math.Max(200,Width/dpi-2), cardH=Math.Max(180,Height/dpi-2);
       FluentCard(g,1,1,cardW,cardH,CardRadius);
 
-      // Stable header (hover never overwrites card title)
-      Label(g,Frozen?"趋势已暂停":"硬件趋势",20,16,96,28,FontCardTitle,Ink,true);
-      Label(g,"近 60 秒",106,16,80,28,FontCaption,Muted);
+      // Stable header (hover never overwrites card title; span/mode shown directly by top-right segmented controls)
+      Label(g,Frozen?"趋势已暂停":"硬件趋势",20,14,120,28,FontCardTitle,Ink,true);
 
       MonitorSample picked=null;
       if(inPlot && hoveredTs.HasValue) {
         foreach(var p in points)if(p.Ts==hoveredTs.Value){picked=p;break;}
       }
 
-      // Live KPI numbers
+      // Live KPI numbers: never resurrect out-of-window stale tail when Frozen or live feed expired.
+      var liveRef=Frozen?frozenLatest:latest;
+      Color cpuNumColor=Power?Ink:ThermalColorForLevel(liveRef?.CpuTemp,85.0,95.0,cpuSevLevel,Ink);
+      Color gpuNumColor=Power?Ink:ThermalColorForLevel(liveRef?.GpuTemp,78.0,88.0,gpuSevLevel,Ink);
+      Color cpuPillColor=(!Power && cpuSevLevel>0)?cpuNumColor:DataCpu;
+      Color gpuPillColor=(!Power && gpuSevLevel>0)?gpuNumColor:DataGpu;
       foreach(bool gpu in new[]{false,true}) {
         Color c=gpu?DataGpu:DataCpu;
-        var val=Reading(latest??(points.Count>0?points.Last():null),gpu);
+        var val=Reading(liveRef,gpu);
         int x=gpu?262:21;
-        Dot(g,c,x+6,74,4);
-        Label(g,gpu?"GPU":"CPU",x+16,54,48,40,FontBody,c,true,StringAlignment.Near,"Segoe UI");
-        Metric(g,val.HasValue?val.Value.ToString(Power?"0.0":"0"):"—",Power?"W":"°C",x+62,85,FontMetric,16,Ink);
+        Dot(g,c,x+6,70,4);
+        Label(g,gpu?"GPU":"CPU",x+16,50,48,40,FontBody,c,true,StringAlignment.Near,"Segoe UI");
+        if(gpu && !val.HasValue && liveRef?.GpuState==GpuTelemetryState.Sleeping) {
+          Label(g,"休眠",x+62,52,90,34,18,Soft,false,StringAlignment.Near);
+        } else {
+          MetricOrEmpty(g,val.HasValue?val.Value.ToString(Power?"0.0":"0"):null,Power?"W":"°C",x+62,81,FontMetric,16,gpu?gpuNumColor:cpuNumColor);
+        }
       }
 
       ComputeRange(out int yMin,out int yMax);
@@ -250,9 +299,16 @@ namespace OmenSuperHub {
         float y=Snap(BottomY-(BottomY-TopY)*i/3f,px);
         using(var pen=new Pen(i==0?Divider:GridLine,px)) g.DrawLine(pen,LeftX,y,RightX,y);
       }
-      for(int i=0;i<=4;i++) {
-        Label(g,i==4?"现在":(60-i*15)+"s",LeftX+i*(RightX-LeftX)/4f-20,BottomY+6,42,24,FontSmall,Soft,false,
-          StringAlignment.Center,i==4?"Microsoft YaHei UI":"Segoe UI");
+      if(WindowSeconds>=300) {
+        for(int i=0;i<=5;i++) {
+          Label(g,i==5?"现在":(5-i)+"m",LeftX+i*(RightX-LeftX)/5f-20,BottomY+8,42,24,FontSmall,Soft,false,
+            StringAlignment.Center,i==5?"Microsoft YaHei UI":"Segoe UI");
+        }
+      } else {
+        for(int i=0;i<=4;i++) {
+          Label(g,i==4?"现在":(60-i*15)+"s",LeftX+i*(RightX-LeftX)/4f-20,BottomY+8,42,24,FontSmall,Soft,false,
+            StringAlignment.Center,i==4?"Microsoft YaHei UI":"Segoe UI");
+        }
       }
 
       // Pass 3: Smooth curves + latest markers
@@ -260,8 +316,8 @@ namespace OmenSuperHub {
       StrokeSeries(g,cpuSegs,DataCpu);
 
       if(picked==null) {
-        if(gpuLatestPt.HasValue)DrawPointMarker(g,gpuLatestPt.Value,DataGpu);
-        if(cpuLatestPt.HasValue)DrawPointMarker(g,cpuLatestPt.Value,DataCpu);
+        if(gpuLatestPt.HasValue)DrawPointMarker(g,gpuLatestPt.Value,gpuPillColor);
+        if(cpuLatestPt.HasValue)DrawPointMarker(g,cpuLatestPt.Value,cpuPillColor);
       }
 
       // Pass 4: Right-axis latest-value capsules (with vertical anti-overlap) + subtle min/max ticks
@@ -284,17 +340,17 @@ namespace OmenSuperHub {
                       && (!gpuPillY.HasValue || Math.Abs(gpuPillY.Value-TopY)>15f);
       bool BotClear() => (!cpuPillY.HasValue || Math.Abs(cpuPillY.Value-BottomY)>15f)
                       && (!gpuPillY.HasValue || Math.Abs(gpuPillY.Value-BottomY)>15f);
-      if(TopClear()) Label(g,yMax.ToString(),RightX+4,TopY-9,44,18,FontSmall,Soft,false,StringAlignment.Far,"Segoe UI");
-      if(BotClear()) Label(g,yMin.ToString(),RightX+4,BottomY-9,44,18,FontSmall,Soft,false,StringAlignment.Far,"Segoe UI");
+      if(TopClear()) Label(g,yMax.ToString(),RightX+6,TopY-9,44,18,FontSmall,Soft,false,StringAlignment.Far,"Segoe UI");
+      if(BotClear()) Label(g,yMin.ToString(),RightX+6,BottomY-9,44,18,FontSmall,Soft,false,StringAlignment.Far,"Segoe UI");
 
       void DrawAxisPill(float? cy,double? val,Color c) {
         if(!cy.HasValue || !val.HasValue)return;
         string txt=Power?(val.Value>=100?val.Value.ToString("0"):val.Value.ToString("0")+"W"):val.Value.ToString("0")+"°";
-        Box(g,RightX+6,cy.Value-9f,44,18,9,Color.FromArgb(IsLight?26:42,c));
-        Label(g,txt,RightX+6,cy.Value-9f,44,18,FontSmall,c,true,StringAlignment.Center,"Segoe UI");
+        Box(g,RightX+8,cy.Value-9f,44,18,9,Color.FromArgb(IsLight?26:42,c));
+        Label(g,txt,RightX+8,cy.Value-9f,44,18,FontSmall,c,true,StringAlignment.Center,"Segoe UI");
       }
-      DrawAxisPill(gpuPillY,gpuLatestVal,DataGpu);
-      DrawAxisPill(cpuPillY,cpuLatestVal,DataCpu);
+      DrawAxisPill(gpuPillY,gpuLatestVal,gpuPillColor);
+      DrawAxisPill(cpuPillY,cpuLatestVal,cpuPillColor);
 
       // Pass 5: Hover crosshair + floating callout bubble (never overlaps card header)
       if(inPlot && picked!=null) {
@@ -330,7 +386,7 @@ namespace OmenSuperHub {
         Label(g,gf,bx+52,by+42,bw-62,18,FontCaption,Ink,true,StringAlignment.Far,"Segoe UI");
       }
 
-      if(points.Count==0)Label(g,"等待监控数据",0,152,cardW,40,FontBody,Muted,false,StringAlignment.Center);
+      if(cpuSegs.Count==0 && gpuSegs.Count==0)Label(g,"等待监控数据",0,(TopY+BottomY)/2f-20,cardW,40,FontBody,Muted,false,StringAlignment.Center);
     }
   }
 }

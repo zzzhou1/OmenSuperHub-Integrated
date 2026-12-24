@@ -43,13 +43,14 @@ namespace OmenSuperHub {
       StartPosition=FormStartPosition.CenterScreen;
       Icon=Properties.Resources.fan;
       BackColor=Page; ForeColor=Ink;
-      Font=body=new Font("Microsoft YaHei UI",9.5f);
-      heading=new Font(Font.FontFamily,18,FontStyle.Bold);
-      section=new Font(Font.FontFamily,11.25f,FontStyle.Bold);
-      bold=new Font(Font,FontStyle.Bold);
+      Font=body=MakeUiFont(FontBody,scale);
+      heading=MakeUiFont(FontTitle,scale,true);
+      section=MakeUiFont(FontCardTitle,scale,true);
+      bold=MakeUiFont(FontBody,scale,true);
       ClientSize=new Size(Px(984),Px(662));
       FormBorderStyle=FormBorderStyle.FixedDialog; MaximizeBox=false; MinimizeBox=false;
       AutoScroll=true;AutoScrollMinSize=ClientSize;
+      HandleCreated+=(s,e)=>ApplyScrollTheme(this);
       var work=Screen.FromPoint(Cursor.Position).WorkingArea;
       Size=new Size(Math.Min(Width,work.Width),Math.Min(Height,work.Height));
       LabelAt("风扇曲线",22,12,240,38,heading);
@@ -63,6 +64,7 @@ namespace OmenSuperHub {
       Place(countBadge,82,14,56,26,libraryCard);
       list.BorderStyle=BorderStyle.None;list.IntegralHeight=false;list.DrawMode=DrawMode.OwnerDrawFixed;
       list.ItemHeight=Px(43);list.DrawItem+=DrawEntry;list.AccessibleName="风扇曲线库";
+      list.HandleCreated+=(s,e)=>ApplyScrollTheme(list);
       Place(list,11,51,275,351,libraryCard);
       copy=ActionButton("复制为新曲线",15,408,267,Copy,false,libraryCard);
       rename=ActionButton("重命名",15,454,129,RenameEntry,false,libraryCard);

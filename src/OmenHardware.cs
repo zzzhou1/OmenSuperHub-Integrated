@@ -382,16 +382,19 @@ namespace OmenSuperHub {
       return SendOmenBiosWmi(0x2E, data, 0) != null;
     }
 
-    public static void SetFanLevel(int fanSpeed1, int fanSpeed2, bool fan3 = false, bool fanClean = false) {
+    public static bool TrySetFanLevel(int fanSpeed1, int fanSpeed2, bool fan3 = false, bool fanClean = false) {
       if (fanClean) {
-        TrySetCleanCreekFanLevel(fanSpeed1, fanSpeed2, fan3);
-        return;
+        return TrySetCleanCreekFanLevel(fanSpeed1, fanSpeed2, fan3);
       }
       byte[] data = new byte[fan3 ? 3 : 2];
       data[0] = (byte)fanSpeed1;
       data[1] = (byte)fanSpeed2;
       if (fan3) data[2] = (byte)((fanSpeed1 + fanSpeed2) / 2);
-      SendOmenBiosWmi(0x2E, data, 0);
+      return SendOmenBiosWmi(0x2E, data, 0) != null;
+    }
+
+    public static void SetFanLevel(int fanSpeed1, int fanSpeed2, bool fan3 = false, bool fanClean = false) {
+      TrySetFanLevel(fanSpeed1, fanSpeed2, fan3, fanClean);
     }
 
     public enum PerformanceMode {

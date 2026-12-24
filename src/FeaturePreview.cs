@@ -85,6 +85,10 @@ namespace OmenSuperHub {
         center.Snapshot=CenterSnapshot;
         center.Command=CenterAction;
         center.Actions=previewActions;
+        liveTempProvider = () => Tuple.Create(lastLiveReading?.CpuTemp, lastLiveReading?.GpuTemp);
+        liveHintsProvider = () => Tuple.Create("预览模拟 · 可在设置中开关", "循环切换预设（模拟）");
+        FanCurveForm.LiveTempProvider = liveTempProvider;
+        HelpForm.LiveHintsProvider = liveHintsProvider;
         center.PopulateCurves=(root,slot)=>CurveQuickMenu.Populate(root,slot,ReadLibrary,(lib,id)=>{
           lib.Bind(slot,id);previewActions.RaiseChanged();center.Tick();
         });
@@ -94,8 +98,11 @@ namespace OmenSuperHub {
     }
 
     bool libraryUnavailable;
+    MonitorSample lastLiveReading;
+    int previewSwitchVersion;
     CenterState CenterSnapshot(){
       var reading=CenterFeed.Current(IntegratedEntry.ExistingData);
+      lastLiveReading=reading;
       if(liveLocation!=null && sampleWindow!=null)
         sampleWindow.UpdateLayout(reading??new MonitorSample(),liveLocation,ScreenForSample(),size,layout,sample.Preset);
       if(library==null && !libraryUnavailable){
@@ -109,7 +116,8 @@ namespace OmenSuperHub {
     void CenterAction(string id){
       if(slots.ContainsKey(id)){
         preset=id;
-        DisplaySampleBelow(MonitorOverlay.NamedSample(CenterFeed.Current(IntegratedEntry.ExistingData)??sample,slots[id]));
+        previewSwitchVersion++;
+        if(overlayVisible) DisplaySampleBelow(MonitorOverlay.NamedSample(lastLiveReading??new MonitorSample(),slots[id]));
         if(phase.Value.ShowPreset)notice.Show(slots[id],ScreenForSample(),sampleWindow?.Bounds??Rectangle.Empty,true);
         previewActions.RaiseChanged();
         return;
@@ -129,14 +137,14 @@ namespace OmenSuperHub {
         case "theme:light":PhaseTools.SetThemeMode(owner,phase,"light");break;
         case "theme:dark":PhaseTools.SetThemeMode(owner,phase,"dark");break;
         case "toggle":
-          overlayVisible=!overlayVisible;
-          DisplaySampleBelow(MonitorOverlay.NamedSample(CenterFeed.Current(IntegratedEntry.ExistingData)??sample,sample.Preset));
+          if(sampleWindow!=null) ClearSample();
+          else DisplaySampleBelow(MonitorOverlay.NamedSample(lastLiveReading??new MonitorSample(),sample.Preset));
           previewActions.RaiseChanged();
           break;
         case "layout":
           ClearSample();
           if(PhaseTools.Layout(owner,phase,slots,preset,true,size)) {
-            DisplaySampleBelow(MonitorOverlay.NamedSample(CenterFeed.Current(IntegratedEntry.ExistingData)??sample,sample.Preset));
+            if(overlayVisible) DisplaySampleBelow(MonitorOverlay.NamedSample(lastLiveReading??new MonitorSample(),sample.Preset));
             previewActions.RaiseChanged();
           }
           break;
@@ -193,7 +201,7 @@ namespace OmenSuperHub {
     }
 
     Screen ScreenForSample()=>Screen.AllScreens.FirstOrDefault(s=>s.DeviceName==device)??Screen.PrimaryScreen;
-    void DisplaySample() => ShowSample(loc,sample);
+    void DisplaySample() => ShowSample(loc,MonitorOverlay.NamedSample(lastLiveReading??new MonitorSample(),sample.Preset));
     void ShowSample(string location,MonitorSample example,bool stock=false) {
       ClearSample();
       sampleWindow=new MonitorOverlay();
@@ -206,7 +214,14 @@ namespace OmenSuperHub {
       sampleWindow?.Dispose();
       sampleWindow=null;
     }
+    Func<Tuple<double?, double?>> liveTempProvider;
+    Func<Tuple<string, string>> liveHintsProvider;
+
     public void Dispose(){
+      if (liveTempProvider != null && ReferenceEquals(FanCurveForm.LiveTempProvider, liveTempProvider))
+        FanCurveForm.LiveTempProvider = null;
+      if (liveHintsProvider != null && ReferenceEquals(HelpForm.LiveHintsProvider, liveHintsProvider))
+        HelpForm.LiveHintsProvider = null;
       ClearSample();notice.Dispose();timeout.Dispose();menu.Dispose();
     }
 
@@ -236,7 +251,10 @@ namespace OmenSuperHub {
       bool showCpuT = true, showCpuP = true, showCpuF = false;
       bool showGpuT = true, showGpuP = true, showGpuF = false;
       bool refreshHigh = false, tempRaw = false, pubPaused = false;
-      bool autoStart = true;
+      bool autoStart = true, trayScrollSwitch = true;
+      bool powerAutoSwitch = false;
+      string powerAcPreset = "PresetCustom3", powerBatteryPreset = "PresetCustom4";
+      int powerSwitchDelaySec = 3;
       string customIcon = "original";
 
       static int[] BuildPreviewFrameRates() => ControlCapabilities.BuildUniqueFrameRateMap();
@@ -306,7 +324,32 @@ namespace OmenSuperHub {
             Label = $"显示器 {idx + 1}" + (sc.Primary ? "（主屏）" : ""),
             Primary = sc.Primary
           }).ToArray();
-        string curveName = host.library?.Find(host.library.Binding(host.preset))?.Name;
+        string boundId = host.library?.Binding(host.preset);
+        var boundEntry = host.library?.Find(boundId);
+        string curveName = boundEntry?.Name;
+        FanCurvePoint[] cpuCurvePts, gpuCurvePts;
+        if (boundEntry?.RawProfile != null && boundEntry.RawProfile.CpuPoints.Count >= 2 && boundEntry.RawProfile.GpuPoints.Count >= 2) {
+          cpuCurvePts = boundEntry.RawProfile.CpuPoints.ToArray();
+          gpuCurvePts = boundEntry.RawProfile.GpuPoints.ToArray();
+        } else if (fanTable == "silent") {
+          cpuCurvePts = new[] {
+            new FanCurvePoint(30, 0), new FanCurvePoint(60, 1800),
+            new FanCurvePoint(82, 3400), new FanCurvePoint(95, 5000)
+          };
+          gpuCurvePts = new[] {
+            new FanCurvePoint(30, 0), new FanCurvePoint(55, 1800),
+            new FanCurvePoint(75, 3400), new FanCurvePoint(87, 5000)
+          };
+        } else {
+          cpuCurvePts = new[] {
+            new FanCurvePoint(40, 1600), new FanCurvePoint(55, 2200),
+            new FanCurvePoint(70, 3200), new FanCurvePoint(82, 4400), new FanCurvePoint(92, 5600)
+          };
+          gpuCurvePts = new[] {
+            new FanCurvePoint(40, 1600), new FanCurvePoint(55, 2400),
+            new FanCurvePoint(68, 3400), new FanCurvePoint(78, 4600), new FanCurvePoint(85, 5600)
+          };
+        }
         var availPresets = CurveLibrary.Slots.Select(k => new PresetOption {
           Key = k,
           Name = host.slots.TryGetValue(k, out var n) ? n : k,
@@ -336,15 +379,22 @@ namespace OmenSuperHub {
           CurrentPreset = host.preset,
           CurrentPresetName = host.slots.TryGetValue(host.preset ?? "", out var pn) ? pn : host.preset,
           IsCustomPreset = host.slots.ContainsKey(host.preset ?? ""),
+          PresetSwitchVersion = host.previewSwitchVersion,
           PresetNames = new Dictionary<string, string>(host.slots),
           PresetSubtitles = BuildPreviewSubtitles(curveName),
           FanMode = fanMode,
           ManualRpm = manualRpm,
           FanTable = fanTable,
           ActiveCurveName = curveName,
+          PersistedCurveId = boundId,
+          PersistedCurveName = curveName,
           FanResponse = fanResponse,
           AutoFanProtect = autoFanProtect,
           FanCleaning = fanCleaning,
+          ActiveCpuCurve = cpuCurvePts,
+          ActiveGpuCurve = gpuCurvePts,
+          ControlCpuTemp = host.lastLiveReading?.CpuTemp,
+          ControlGpuTemp = host.lastLiveReading?.GpuTemp,
           CpuPowerWatts = cpuWatts,
           TppWatts = tppWatts,
           MaxFrameRate = maxFrameRate,
@@ -389,9 +439,15 @@ namespace OmenSuperHub {
           TempRaw = tempRaw,
           PublishingPaused = pubPaused,
           AutoStart = autoStart,
+          TrayScrollSwitch = trayScrollSwitch,
+          PowerAutoSwitch = powerAutoSwitch,
+          PowerAcPreset = powerAcPreset,
+          PowerBatteryPreset = powerBatteryPreset,
+          PowerSwitchDelaySec = powerSwitchDelaySec,
+          IsPowerOnline = SystemInformation.PowerStatus.PowerLineStatus == PowerLineStatus.Online,
           CustomIcon = customIcon,
           Notices = host.phase.Value.ShowPreset,
-          Reading = CenterFeed.Current(IntegratedEntry.ExistingData) ?? host.sample
+          Reading = host.lastLiveReading
         };
       }
 
@@ -478,8 +534,15 @@ namespace OmenSuperHub {
         RaiseChanged();
         return CommandResult.Success($"预览模拟：已设定手动 {manualRpm} RPM");
       }
-      public CommandResult SetFanTable(string table) {
+      public CommandResult SetFanTable(string table, string expectedPreset = null, int? expectedPresetVersion = null, string expectedCurveId = null) {
         if (fanCleaning) return CommandResult.Fail("正在执行模拟除尘。");
+        if (expectedPreset != null && !string.Equals(host.preset, expectedPreset, StringComparison.Ordinal))
+          return CommandResult.Fail("预设已切换，本次操作已取消。");
+        if (expectedPresetVersion.HasValue && host.previewSwitchVersion != expectedPresetVersion.Value)
+          return CommandResult.Fail("预设已切换，本次操作已取消。");
+        string curBound = host.library?.Binding(host.preset);
+        if (expectedPreset != null && !string.Equals(curBound, expectedCurveId, StringComparison.Ordinal))
+          return CommandResult.Fail("曲线绑定已变更，本次操作已取消。");
         fanTable = table == "silent" || table == "custom" ? table : "cool";
         if (host.library != null && host.slots.ContainsKey(host.preset)) host.library.Bind(host.preset, null);
         RaiseChanged();
@@ -621,7 +684,7 @@ namespace OmenSuperHub {
       }
       public CommandResult SetOverlayVisible(bool visible) {
         host.overlayVisible = visible;
-        if (visible) host.DisplaySampleBelow(MonitorOverlay.NamedSample(CenterFeed.Current(IntegratedEntry.ExistingData) ?? host.sample, host.sample.Preset));
+        if (visible) host.DisplaySampleBelow(MonitorOverlay.NamedSample(host.lastLiveReading ?? new MonitorSample(), host.sample.Preset));
         else host.ClearSample();
         RaiseChanged();
         return CommandResult.Success();
@@ -658,6 +721,15 @@ namespace OmenSuperHub {
       public CommandResult SetTempRaw(bool raw) { tempRaw = raw; RaiseChanged(); return CommandResult.Success(); }
       public CommandResult SetPublishingPaused(bool paused) { pubPaused = paused; RaiseChanged(); return CommandResult.Success(); }
       public CommandResult SetAutoStart(bool on) { autoStart = on; RaiseChanged(); return CommandResult.Success(); }
+      public CommandResult SetTrayScrollSwitch(bool on) { trayScrollSwitch = on; RaiseChanged(); return CommandResult.Success(on ? "预览模拟：已启用托盘滚轮切档" : "预览模拟：已关闭托盘滚轮切档"); }
+      public CommandResult SetPowerAutoSwitch(bool enabled, string acPreset, string batteryPreset, int delaySec) {
+        powerAutoSwitch = enabled;
+        if (!string.IsNullOrEmpty(acPreset)) powerAcPreset = acPreset;
+        if (!string.IsNullOrEmpty(batteryPreset)) powerBatteryPreset = batteryPreset;
+        powerSwitchDelaySec = Math.Max(0, Math.Min(15, delaySec));
+        RaiseChanged();
+        return CommandResult.Success(enabled ? "预览模拟：已开启电源自动切换预设" : "预览模拟：已关闭电源自动切换预设");
+      }
       public CommandResult SetCustomIcon(string mode) { customIcon = mode ?? "original"; RaiseChanged(); return CommandResult.Success(); }
       public void OpenHelp() { StudioDialog.Show(host.owner, "当前为只读预览模式，不会改动现用配置或硬件状态。", "OSH 预览", MessageBoxButtons.OK, MessageBoxIcon.Information); }
     }

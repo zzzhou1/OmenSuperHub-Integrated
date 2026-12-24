@@ -1,4 +1,5 @@
 ﻿using System;
+using System.Collections.Generic;
 using System.Drawing;
 using System.Globalization;
 using System.Linq;
@@ -144,7 +145,62 @@ namespace OmenSuperHub {
       text.AppendLine().Append("自定义曲线 ").Append(count).Append(" 条    风扇模板 3 份    全局快捷键 ")
         .Append(options.Hotkeys.Enabled ? "开启" : "关闭");
       if (phase == null || curves == null) text.AppendLine().Append("缺少的配置文件将恢复为默认值。");
+      var lowCurves = FindLowRpmLegacyCurves(doc["Files"] as JObject);
+      if (lowCurves.Count > 0) {
+        string list = lowCurves.Count <= 3
+          ? string.Join("、", lowCurves)
+          : string.Join("、", lowCurves.Take(3)) + $" 等 {lowCurves.Count} 条";
+        text.AppendLine().Append("注意：含低于 ").Append(FanCurveProfile.MinHighTempFanRpm)
+          .Append(" RPM 的旧版曲线（").Append(list).Append("），恢复后将回退安全默认曲线，需调高最高温转速方可启用。");
+      }
       return text.ToString();
+    }
+
+    static List<string> FindLowRpmLegacyCurves(JObject files) {
+      var low = new List<string>();
+      if (files == null) return low;
+      var templates = new[] {
+        Tuple.Create("silent.txt", "静音模板(silent.txt)"),
+        Tuple.Create("cool.txt", "降温模板(cool.txt)"),
+        Tuple.Create("custom.txt", "原自定义(custom.txt)")
+      };
+      foreach (var item in templates) {
+        string raw = (string)files[item.Item1];
+        if (string.IsNullOrWhiteSpace(raw)) continue;
+        try {
+          var prof = FanCurveProfile.ParseText(raw.TrimStart('\uFEFF'), out _);
+          if (!FanCurveProfile.IsSafeCurvePoints(prof.CpuPoints, out _) ||
+              !FanCurveProfile.IsSafeCurvePoints(prof.GpuPoints, out _)) {
+            low.Add(item.Item2);
+          }
+        } catch { }
+      }
+      string curvesJson = (string)files[CurveLibrary.FileName];
+      if (!string.IsNullOrWhiteSpace(curvesJson)) {
+        try {
+          var curves = JObject.Parse(curvesJson.TrimStart('\uFEFF'))["Curves"] as JArray;
+          if (curves != null) {
+            foreach (var c in curves) {
+              string name = (string)c["Name"] ?? (string)c["Id"] ?? "未命名曲线";
+              if (IsLowRpmPairArray(c["Cpu"] as JArray) || IsLowRpmPairArray(c["Gpu"] as JArray))
+                low.Add("曲线「" + name + "」");
+            }
+          }
+        } catch { }
+      }
+      return low;
+    }
+
+    static bool IsLowRpmPairArray(JArray pts) {
+      if (pts == null || pts.Count == 0) return false;
+      int maxTemp = int.MinValue, speedAtMax = 0;
+      foreach (var p in pts) {
+        var arr = p as JArray;
+        if (arr == null || arr.Count != 2) continue;
+        int t = (int)arr[0], s = (int)arr[1];
+        if (t > maxTemp) { maxTemp = t; speedAtMax = s; }
+      }
+      return maxTemp != int.MinValue && speedAtMax < FanCurveProfile.MinHighTempFanRpm;
     }
 
     void Restore(object sender, EventArgs args) {

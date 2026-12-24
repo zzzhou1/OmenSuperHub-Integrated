@@ -26,6 +26,7 @@ public class GenericCpu : Hardware
     private readonly double _estimatedTimeStampCounterFrequency;
     private readonly double _estimatedTimeStampCounterFrequencyError;
     private readonly bool _isInvariantTimeStampCounter;
+    private readonly bool _lightweightCpu;
     private readonly Sensor[] _threadLoads;
 
     private readonly Sensor _totalLoad;
@@ -56,37 +57,42 @@ public class GenericCpu : Hardware
         // Check if processor supports an invariant TSC.
         _isInvariantTimeStampCounter = cpuId[0][0].ExtData.GetLength(0) > 7 && (cpuId[0][0].ExtData[7, 3] & 0x100) != 0;
 
-        _totalLoad = _coreCount > 1 ? new Sensor("CPU Total", 0, SensorType.Load, this, settings) : null;
-        _maxLoad = _coreCount > 1 ? new Sensor("CPU Core Max", 1, SensorType.Load, this, settings) : null;
+        _lightweightCpu = settings != null && settings.GetValue("osh.lightweightCpu", "0") == "1";
 
-        _cpuLoad = new CpuLoad(cpuId);
-        if (_cpuLoad.IsAvailable)
+        if (!_lightweightCpu)
         {
-            _threadLoads = new Sensor[_threadCount];
-            for (int coreIdx = 0; coreIdx < cpuId.Length; coreIdx++)
-            {
-                for (int threadIdx = 0; threadIdx < cpuId[coreIdx].Length; threadIdx++)
-                {
-                    int thread = cpuId[coreIdx][threadIdx].Thread;
-                    if (thread < _threadLoads.Length)
-                    {
-                        // Some cores may have 2 threads while others have only one (e.g. P-cores vs E-cores on Intel 12th gen).
-                        string sensorName = CoreString(coreIdx) + (cpuId[coreIdx].Length > 1 ? $" Thread #{threadIdx + 1}" : string.Empty);
-                        _threadLoads[thread] = new Sensor(sensorName, thread + 2, SensorType.Load, this, settings);
+            _totalLoad = _coreCount > 1 ? new Sensor("CPU Total", 0, SensorType.Load, this, settings) : null;
+            _maxLoad = _coreCount > 1 ? new Sensor("CPU Core Max", 1, SensorType.Load, this, settings) : null;
 
-                        ActivateSensor(_threadLoads[thread]);
+            _cpuLoad = new CpuLoad(cpuId);
+            if (_cpuLoad.IsAvailable)
+            {
+                _threadLoads = new Sensor[_threadCount];
+                for (int coreIdx = 0; coreIdx < cpuId.Length; coreIdx++)
+                {
+                    for (int threadIdx = 0; threadIdx < cpuId[coreIdx].Length; threadIdx++)
+                    {
+                        int thread = cpuId[coreIdx][threadIdx].Thread;
+                        if (thread < _threadLoads.Length)
+                        {
+                            // Some cores may have 2 threads while others have only one (e.g. P-cores vs E-cores on Intel 12th gen).
+                            string sensorName = CoreString(coreIdx) + (cpuId[coreIdx].Length > 1 ? $" Thread #{threadIdx + 1}" : string.Empty);
+                            _threadLoads[thread] = new Sensor(sensorName, thread + 2, SensorType.Load, this, settings);
+
+                            ActivateSensor(_threadLoads[thread]);
+                        }
                     }
                 }
-            }
 
-            if (_totalLoad != null)
-            {
-                ActivateSensor(_totalLoad);
-            }
+                if (_totalLoad != null)
+                {
+                    ActivateSensor(_totalLoad);
+                }
 
-            if (_maxLoad != null)
-            {
-                ActivateSensor(_maxLoad);
+                if (_maxLoad != null)
+                {
+                    ActivateSensor(_maxLoad);
+                }
             }
         }
 
@@ -261,7 +267,7 @@ public class GenericCpu : Hardware
             }
         }
 
-        if (_cpuLoad.IsAvailable)
+        if (!_lightweightCpu && _cpuLoad != null && _cpuLoad.IsAvailable)
         {
             _cpuLoad.Update();
 

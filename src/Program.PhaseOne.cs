@@ -28,15 +28,23 @@ namespace OmenSuperHub {
           controlCenter.StartPosition=FormStartPosition.Manual;
           controlCenter.Location=new Point(x,y);
         }
-        controlCenter.FormClosing+=(s,e)=> {
-          if(controlCenter!=null && controlCenter.WindowState==FormWindowState.Normal)
-            lastControlCenterLocation=controlCenter.Location;
+        var cc = controlCenter;
+        cc.FormClosing+=(s,e)=> {
+          if(cc!=null && cc.WindowState==FormWindowState.Normal)
+            lastControlCenterLocation=cc.Location;
+        };
+        cc.FormClosed+=(s,e)=> {
+          if(ReferenceEquals(controlCenter,cc))controlCenter=null;
         };
         controlCenter.Actions=GetControlActions();
         controlCenter.PopulateCurves=(root,slot)=>CurveQuickMenu.Populate(root,slot,
           ()=>ReadCurveLibraryFast()??ReadCurveLibrary(),(lib,id)=>{
             if(slot==currentPreset && !monitorSleeping && !phaseBusy && !monitorClosing)BindFanCurve(lib,slot,id);
           });
+        controlCenter.SeedRecentSamples=spanSec=>{
+          var mem=GetRecentMemorySamples(MonitorSample.Now,spanSec);
+          return mem.Count>0?mem:CenterFeed.Recent(MonitorRoot,MonitorSample.Now,spanSec);
+        };
         controlCenter.Snapshot=()=>phaseStore==null?null:new CenterState {
           Names=CurveLibrary.Slots.ToDictionary(k=>k,GetPresetDisplayName),
           Preset=currentPreset,Curve=activeCurveName??fanTable,Reading=lastReading,
@@ -131,7 +139,7 @@ namespace OmenSuperHub {
             }
             break;
         }
-      } finally {phaseBusy=false;}
+      } finally { phaseBusy = false; TryReplayDeferredPowerAutoSwitch(); }
     }
 
     static CommandResult ApplyHotkeysEnabledShared(bool enabled) {

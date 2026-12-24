@@ -224,6 +224,7 @@ namespace OmenSuperHub {
       inner.LostFocus += (s, e) => { SyncInnerColor(); Invalidate(); };
       inner.MouseEnter += (s, e) => { hover = true; Invalidate(); };
       inner.MouseLeave += (s, e) => { hover = false; Invalidate(); };
+      inner.TextChanged += (s, e) => OnTextChanged(e);
       Controls.Add(inner);
       LayoutInner();
     }

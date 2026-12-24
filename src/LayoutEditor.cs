@@ -75,16 +75,17 @@ namespace OmenSuperHub {
       MaximizeBox = MinimizeBox = false;
       Icon = Properties.Resources.fan;
       Text = preview ? "浮窗排版 · 仅试用" : "浮窗排版";
-      Font = body = new Font("Microsoft YaHei UI",9.5f);
-      strong = new Font(body,FontStyle.Bold);
-      section = new Font(body.FontFamily,11.25f,FontStyle.Bold);
-      title = new Font(body.FontFamily,18,FontStyle.Bold);
+      Font = body = StudioUi.MakeUiFont(StudioUi.FontBody, dpi);
+      strong = StudioUi.MakeUiFont(StudioUi.FontBody, dpi, true);
+      section = StudioUi.MakeUiFont(StudioUi.FontCardTitle, dpi, true);
+      title = StudioUi.MakeUiFont(StudioUi.FontTitle, dpi, true);
       BackColor = Page;
       ForeColor = Ink;
       DoubleBuffered = true;
       ClientSize = new Size(Px(942),Px(690));
       AutoScroll = true;
       AutoScrollMinSize = ClientSize;
+      HandleCreated += (s,e) => StudioUi.ApplyScrollTheme(this);
       var area = Screen.FromPoint(Cursor.Position).WorkingArea;
       Size = new Size(Math.Min(Width,area.Width),Math.Min(Height,area.Height));
       Caption("浮窗编辑",22,11,128,40,title);
@@ -202,6 +203,7 @@ namespace OmenSuperHub {
       var slider=Place(new StudioSlider(dpi,min,max,suffix,color??(()=>StudioUi.Mint)){AccessibleName=name},x,y,width,30);
       slider.BeginGesture+=()=>{gesture=true;recorded=false;};
       slider.EndGesture+=()=>gesture=false;
+      slider.Cancelled+=CancelSliderEdit;
       return slider;
     }
     StudioChoice Choices(string name,int x,int y,int width,params string[] values) =>
@@ -218,8 +220,30 @@ namespace OmenSuperHub {
       if(past.Count==60)past.RemoveAt(0);
       past.Add(Snapshot(Target));future.Clear();
     }
+    void CancelSliderEdit(){
+      if(!recorded || past.Count==0)return;
+      var prev=past[past.Count-1];
+      past.RemoveAt(past.Count-1);
+      recorded=false;
+      if(prev.Value==null)drafts.Remove(prev.Key);else drafts[prev.Key]=prev.Value;
+      if(Target==prev.Key)LoadTarget();else slot.SelectedItem=prev.Key;
+    }
+    bool AnySliderDragging() =>
+      (gap!=null && gap.IsDragging) || (opacity!=null && opacity.IsDragging) ||
+      (outline!=null && outline.IsDragging) || (warm!=null && warm.IsDragging) ||
+      (hot!=null && hot.IsDragging);
+    void CancelActiveSliders(){
+      gap?.CancelActiveGesture();
+      opacity?.CancelActiveGesture();
+      outline?.CancelActiveGesture();
+      warm?.CancelActiveGesture();
+      hot?.CancelActiveGesture();
+      gesture=false;
+      recorded=false;
+    }
     void Navigate(List<Revision> source,List<Revision> destination){
       if(source.Count==0)return;
+      recorded=false;
       var edit=source.Last();source.RemoveAt(source.Count-1);
       destination.Add(Snapshot(edit.Key));
       if(edit.Value==null)drafts.Remove(edit.Key);else drafts[edit.Key]=edit.Value;
@@ -235,11 +259,18 @@ namespace OmenSuperHub {
       notice.Text="已粘贴到"+presetNames[Target]+"，可撤销。";
     }
     protected override bool ProcessCmdKey(ref Message msg,Keys keys) {
-      if(keys==(Keys.Control|Keys.Z))Navigate(past,future);
-      else if(keys==(Keys.Control|Keys.Y))Navigate(future,past);
-      else if(keys==(Keys.Control|Keys.C))CopyLayout();
-      else if(keys==(Keys.Control|Keys.V))PasteLayout();
-      else return base.ProcessCmdKey(ref msg,keys);
+      if(keys==(Keys.Control|Keys.Z)) {
+        if(AnySliderDragging()){CancelActiveSliders();return true;}
+        Navigate(past,future);
+      } else if(keys==(Keys.Control|Keys.Y)) {
+        if(AnySliderDragging())CancelActiveSliders();
+        Navigate(future,past);
+      } else if(keys==(Keys.Control|Keys.C)) {
+        CopyLayout();
+      } else if(keys==(Keys.Control|Keys.V)) {
+        if(AnySliderDragging())CancelActiveSliders();
+        PasteLayout();
+      } else return base.ProcessCmdKey(ref msg,keys);
       return true;
     }
 

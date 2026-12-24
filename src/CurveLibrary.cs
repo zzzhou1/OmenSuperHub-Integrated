@@ -128,7 +128,7 @@ namespace OmenSuperHub {
         if (row == null || !Guid.TryParseExact(row.Id, "N", out _) || !seenIds.Add(row.Id))
           throw new InvalidDataException("曲线编号无效或重复。");
         var profile = new FanCurveProfile(Points(row.Cpu), Points(row.Gpu));
-        Validate(profile, cpuMax, gpuMax, fanMax);
+        Validate(profile, cpuMax, gpuMax, fanMax, requireHighTempFloor: false);
         entries.Add(new CurveEntry(row.Id, CheckName(row.Name), profile, false, true));
       }
       foreach (var pair in doc.Bindings) {
@@ -170,7 +170,7 @@ namespace OmenSuperHub {
     static int[][] Pairs(List<FanCurvePoint> points) =>
       points.Select(p => new[] { p.Temperature, p.FanSpeed }).ToArray();
 
-    internal static void Validate(FanCurveProfile profile, int cpuMax, int gpuMax, int fanMax) {
+    internal static void Validate(FanCurveProfile profile, int cpuMax, int gpuMax, int fanMax, bool requireHighTempFloor = true) {
       if (profile == null) throw new InvalidDataException("缺少曲线数据。");
       void Check(List<FanCurvePoint> points, int limit, string device) {
         if (points.Count < 2 || points.Count > 128)
@@ -184,7 +184,12 @@ namespace OmenSuperHub {
           lastTemp = p.Temperature;
           lastSpeed = p.FanSpeed;
         }
-        if (lastSpeed < 100) throw new InvalidDataException(device + " 最高温度的转速不能为零。");
+        if (requireHighTempFloor) {
+          if (lastSpeed < FanCurveProfile.MinHighTempFanRpm)
+            throw new InvalidDataException($"{device} 最高温度节点转速不能低于 {FanCurveProfile.MinHighTempFanRpm} RPM（当前 {lastSpeed} RPM），以确保高负载散热安全。");
+        } else if (lastSpeed < 100) {
+          throw new InvalidDataException(device + " 最高温度的转速不能为零。");
+        }
       }
       Check(profile.CpuPoints, cpuMax, "CPU");
       Check(profile.GpuPoints, gpuMax, "GPU");
@@ -234,12 +239,30 @@ namespace OmenSuperHub {
     }
     internal void Bind(string slot, string id) {
       RequireSlot(slot);
-      if (id != null) RequireCustom(id);
+      if (id != null) {
+        var entry = RequireCustom(id);
+        Validate(entry.RawProfile, cpuMax, gpuMax, fanMax, requireHighTempFloor: true);
+      }
       if (Binding(slot) == id) return;
       var next = new Dictionary<string,string>(bindings);
       if (id == null) next.Remove(slot);
       else next[slot] = id;
       Commit(entries, next);
+    }
+
+    // Compensation-only rollback for persisted bindings (including legacy <1200 RPM curves):
+    // preserves storage compatibility without activating unsafe curves, and never overwrites a concurrent new binding.
+    internal bool RestoreBindingRaw(string slot, string id) {
+      RequireSlot(slot);
+      if (string.IsNullOrEmpty(id)) return false;
+      RequireCustom(id);
+      string current = Binding(slot);
+      if (string.Equals(current, id, StringComparison.Ordinal)) return true;
+      if (!string.IsNullOrEmpty(current)) return false;
+      var next = new Dictionary<string,string>(bindings);
+      next[slot] = id;
+      Commit(entries, next);
+      return true;
     }
 
     // Commit the names, points and assignments together. A failed write never
